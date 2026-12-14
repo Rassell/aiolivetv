@@ -24,6 +24,7 @@ export enum ErrorCode {
   METHOD_NOT_ALLOWED = 'METHOD_NOT_ALLOWED',
   RATE_LIMIT_EXCEEDED = 'RATE_LIMIT_EXCEEDED',
   BAD_REQUEST = 'BAD_REQUEST',
+  CHANNEL_NOT_FOUND = 'CHANNEL_NOT_FOUND',
   UNAUTHORIZED = 'UNAUTHORIZED',
   FORBIDDEN = 'FORBIDDEN',
 }
@@ -34,6 +35,10 @@ interface ErrorDetails {
 }
 
 export const ErrorMap: Record<ErrorCode, ErrorDetails> = {
+  [ErrorCode.CHANNEL_NOT_FOUND]: {
+    statusCode: 404,
+    message: 'Channel not found',
+  },
   [ErrorCode.MISSING_REQUIRED_FIELDS]: {
     statusCode: 400,
     message: 'Required fields are missing',
@@ -124,6 +129,12 @@ export class APIError extends Error {
   ) {
     super(message || ErrorMap[code].message);
     this.name = 'APIError';
+  }
+}
+
+export class ChannelNotFoundError extends APIError {
+  constructor(message?: string) {
+    super(ErrorCode.CHANNEL_NOT_FOUND, 404, message);
   }
 }
 

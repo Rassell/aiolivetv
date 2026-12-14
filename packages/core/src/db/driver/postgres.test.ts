@@ -1,17 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DbError } from '../errors.js';
+vi.mock('../../logging/logger.js', () => ({
+  createLogger: () => ({ debug: vi.fn(), warn: vi.fn() }),
+}));
 
 const fixture = vi.hoisted(() => ({
   query: vi.fn(),
-  clientQuery: vi.fn(),
+  connect: vi.fn(),
   release: vi.fn(),
 }));
 vi.mock('pg', () => ({
   Pool: class {
-    query = fixture.query;
     on() {}
     async connect() {
-      return { query: fixture.clientQuery, release: fixture.release };
+      await fixture.connect();
+      return {
+        query: fixture.query,
+        release: fixture.release,
+        on: vi.fn(),
+        off: vi.fn(),
+      };
     }
   },
 }));
@@ -32,14 +40,19 @@ describe('PostgreSQL connection recovery', () => {
   });
 
   it('stops after one retry and classifies the connection failure', async () => {
-    fixture.query.mockRejectedValue(
+    fixture.connect.mockRejectedValue(
       new Error('timeout exceeded when trying to connect')
     );
     const driver = new PostgresDriver('postgresql://localhost/test');
     await expect(driver.query('SELECT id FROM users')).rejects.toMatchObject({
       kind: 'connection',
     });
-    expect(fixture.query).toHaveBeenCalledTimes(2);
+    expect(fixture.connect).toHaveBeenCalledTimes(2);
+    expect(fixture.release).not.toHaveBeenCalled();
+    fixture.connect.mockResolvedValue(undefined);
+    fixture.query.mockResolvedValue({ rows: [{ id: 1 }], rowCount: 1 });
+    expect(await driver.query('SELECT id FROM users')).toEqual([{ id: 1 }]);
+    expect(fixture.release).toHaveBeenCalledOnce();
   });
 
   it('does not retry writes or non-connection errors', async () => {
@@ -61,7 +74,7 @@ describe('PostgreSQL connection recovery', () => {
   });
 
   it('does not retry statements inside a transaction', async () => {
-    fixture.clientQuery
+    fixture.query
       .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'))
       .mockResolvedValueOnce({ rows: [], rowCount: 0 });
@@ -69,7 +82,7 @@ describe('PostgreSQL connection recovery', () => {
     await expect(
       driver.tx((tx) => tx.query('SELECT id FROM users'))
     ).rejects.toMatchObject({ kind: 'connection' });
-    expect(fixture.clientQuery.mock.calls.map(([sql]) => sql)).toEqual([
+    expect(fixture.query.mock.calls.map(([sql]) => sql)).toEqual([
       'BEGIN',
       'SELECT id FROM users',
       'ROLLBACK',

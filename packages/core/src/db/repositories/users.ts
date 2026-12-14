@@ -1,5 +1,6 @@
 ﻿import { UserData } from '../schemas.js';
 import { getDb } from '../db.js';
+import { DbError } from '../errors.js';
 import { sql } from '../sql.js';
 import { config as appConfig } from '../../config/index.js';
 import {
@@ -34,6 +35,9 @@ interface UserRow {
 
 function dbError(err: unknown, fallback = constants.ErrorCode.DATABASE_ERROR) {
   if (err instanceof constants.APIError) return err;
+  if (err instanceof DbError && err.kind === 'connection') {
+    return new APIError(constants.ErrorCode.DATABASE_ERROR, 503);
+  }
   return new APIError(fallback);
 }
 
@@ -132,7 +136,7 @@ export class UserRepository {
       return row !== null;
     } catch (error) {
       logger.error(`Error checking user existence: ${error}`);
-      throw new APIError(constants.ErrorCode.DATABASE_ERROR);
+      throw dbError(error);
     }
   }
 
@@ -148,7 +152,7 @@ export class UserRepository {
       if (error instanceof APIError) throw error;
       const msg = error instanceof Error ? error.message : String(error);
       logger.error(`Error retrieving user ${uuid}: ${msg}`);
-      throw new APIError(constants.ErrorCode.DATABASE_ERROR);
+      throw dbError(error);
     }
   }
 
@@ -170,6 +174,7 @@ export class UserRepository {
             `Merged parent config ${config.parentConfig!.uuid} for user ${uuid}`
           );
         } catch (e) {
+          if (e instanceof DbError) throw e;
           const msg = e instanceof Error ? e.message : String(e);
           logger.warn(
             `Could not load parent config ${config.parentConfig!.uuid} for user ${uuid}: ${msg}`
@@ -177,13 +182,13 @@ export class UserRepository {
         }
       }
 
-      logger.info(`Retrieved configuration for user ${uuid}`);
+      logger.debug('Retrieved user configuration');
       return config;
     } catch (error) {
       if (error instanceof APIError) throw error;
       const msg = error instanceof Error ? error.message : String(error);
       logger.error(`Error retrieving user ${uuid}: ${msg}`);
-      throw new APIError(constants.ErrorCode.DATABASE_ERROR);
+      throw dbError(error);
     }
   }
 
@@ -192,28 +197,45 @@ export class UserRepository {
     password: string
   ): Promise<UserData> {
     const db = getDb();
-    const row = await db.maybeOne<UserRow>(
-      sql`SELECT config, config_salt, password_hash FROM users WHERE uuid = ${uuid}`
+    // Use the database clock for both SQLite and Postgres. Recheck on write
+    // so concurrent reads cannot keep rewriting the same activity timestamp.
+    const due = sql`(accessed_at IS NULL OR accessed_at < ${db.intervalAgo(1, 'minutes')})`;
+    const started = performance.now();
+    const row = await db.maybeOne<UserRow & { touch_due: boolean | number }>(
+      sql`SELECT config, config_salt, password_hash, ${due} AS touch_due
+          FROM users WHERE uuid = ${uuid}`
     );
 
     if (!row || !row.config) {
       throw new APIError(constants.ErrorCode.USER_INVALID_DETAILS);
     }
 
-    await db.exec(
-      sql`UPDATE users SET accessed_at = CURRENT_TIMESTAMP WHERE uuid = ${uuid}`
-    );
-
+    const loaded = performance.now();
     const isValid = await verifyHash(password, row.password_hash);
     if (!isValid) {
       throw new APIError(constants.ErrorCode.USER_INVALID_DETAILS);
     }
 
+    const verified = performance.now();
     const decryptedConfig = await this.decryptConfig(
       row.config,
       password,
       row.config_salt
     );
+    logger.debug(
+      {
+        readMs: loaded - started,
+        verifyMs: verified - loaded,
+        decryptMs: performance.now() - verified,
+        touchDue: Boolean(row.touch_due),
+      },
+      'user configuration loaded'
+    );
+    if (row.touch_due) {
+      await db.exec(
+        sql`UPDATE users SET accessed_at = CURRENT_TIMESTAMP WHERE uuid = ${uuid} AND ${due}`
+      );
+    }
 
     decryptedConfig.trusted =
       appConfig.userLimits.trusted.uuids

@@ -4,10 +4,12 @@ const mockGetChannels = vi.fn();
 const mockGetFullEpg = vi.fn();
 const mockGenerateStreamUrl = vi.fn();
 const mockGetChannelCategories = vi.fn();
+vi.mock('../../logging/logger.js', () => ({
+  createLogger: () => ({ warn: vi.fn() }),
+}));
 
 vi.mock('@iptv/xtream-api', () => ({
   Xtream: vi.fn().mockImplementation(() => ({
-    getChannels: mockGetChannels,
     getFullEPG: mockGetFullEpg,
     generateStreamUrl: mockGenerateStreamUrl,
     getChannelCategories: mockGetChannelCategories,
@@ -15,7 +17,31 @@ vi.mock('@iptv/xtream-api', () => ({
 }));
 
 vi.mock('@iptv/xtream-api/standardized', () => ({
-  standardizedSerializer: { type: 'standardized', serializers: {} },
+  standardizedSerializer: {
+    type: 'standardized',
+    serializers: {
+      channels: (rows: Array<{ original: unknown }>) =>
+        rows.map((row) => row.original),
+    },
+  },
+}));
+
+vi.mock('../../utils/http.js', () => ({
+  makeRequest: async (url: string) => {
+    if (url.includes('get_profile')) return Response.json({ user_info: {} });
+    const categoryId =
+      new URL(url).searchParams.get('category_id') ?? undefined;
+    const channels = await mockGetChannels({ categoryId });
+    return {
+      ok: true,
+      json: async () =>
+        channels.map((original: { id: string; name: string }) => ({
+          stream_id: original.id,
+          name: original.name,
+          original,
+        })),
+    };
+  },
 }));
 
 vi.mock('../../utils/index.js', () => ({
@@ -164,7 +190,7 @@ describe('XtreamAddon', () => {
       password: 'pass',
       timeout: 5000,
     });
-    await expect(addon.getCatalog()).rejects.toThrow('Unavailable');
+    await expect(addon.getCatalog()).rejects.toThrow('provider unavailable');
     mockGetChannels.mockResolvedValue([channel]);
     expect(await addon.getCatalog()).toHaveLength(1);
   });
@@ -260,6 +286,27 @@ describe('XtreamAddon', () => {
     );
     expect(requested).toEqual(['1339', '513']);
     expect(channels).toHaveLength(1);
+  });
+
+  it('does not cache partial catalogs or report missing channels as confirmed removals', async () => {
+    const addon = new XtreamAddon({
+      url: 'https://example.org',
+      username: 'user',
+      password: 'pass',
+      timeout: 5000,
+      categoryId: '10,20',
+    });
+    mockGetChannels.mockRejectedValueOnce(new Error('offline'));
+    const response = await addon.getCatalogResponse();
+    expect(response.metas).toHaveLength(1);
+    expect(response.cacheMaxAge).toBe(0);
+    mockGetChannels.mockRejectedValueOnce(new Error('offline'));
+    await expect(
+      addon.getMeta(encodeChannelId('missing'))
+    ).rejects.toMatchObject({ statusCode: 502 });
+    await expect(
+      addon.getMeta(encodeChannelId('missing'))
+    ).rejects.toMatchObject({ statusCode: 404 });
   });
 
   it('adds categories whose name matches the regex, case-insensitively', async () => {

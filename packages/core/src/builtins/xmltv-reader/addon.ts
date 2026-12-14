@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { Manifest, Meta, MetaPreview } from '../../db/index.js';
-import { TV_TYPE } from '../../utils/constants.js';
+import { TV_TYPE, ChannelNotFoundError } from '../../utils/constants.js';
 import {
   bareChannelPreview,
   buildEpgCatalogResponse,
@@ -264,7 +264,7 @@ export class XmltvAddon {
     const channel = data.channels.find(
       (item) => item.id.trim().toLowerCase() === channelId
     );
-    if (!channel) throw new Error(`Channel not found: ${channelId}`);
+    if (!channel) throw new ChannelNotFoundError();
     const encodedId = encodeChannelId(channel.id);
     const guideDate = resolveGuideDate();
     const { timeShiftMinutes } = this.config;

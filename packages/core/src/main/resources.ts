@@ -1,4 +1,5 @@
 import pLimit from 'p-limit';
+import { ChannelNotFoundError } from '../utils/constants.js';
 import {
   createLogger,
   constants,
@@ -600,9 +601,7 @@ async function resolveStreamChannelIdForAddon(
   const acceptsChannelId =
     !rejectedIds.has(channelId) &&
     (!streamResource?.idPrefixes?.length ||
-      streamResource.idPrefixes.some((prefix) =>
-        channelId.startsWith(prefix)
-      ));
+      streamResource.idPrefixes.some((prefix) => channelId.startsWith(prefix)));
   if (
     acceptsChannelId &&
     (streamResource?.idPrefixes?.length ||
@@ -1136,12 +1135,17 @@ export async function getMeta(
         }));
 
   if (candidates.length === 0) {
-    logger.warn({ type, id }, 'no supported addon found for meta request');
-    if (!isLiveChannel) return { success: false, data: null, errors: [] };
+    logger.debug(
+      { type, reason: 'unsupported_id' },
+      'no supported addon found for meta request'
+    );
+    if (!channelMapping?.name?.trim())
+      return { success: false, data: null, errors: [] };
   }
 
   const errors: Array<{ title: string; description: string }> = [];
 
+  let failures = 0;
   for (const candidate of candidates) {
     logger.debug(
       {
@@ -1216,6 +1220,8 @@ export async function getMeta(
       }
       return { success: true, data: meta, errors: [] };
     } catch (error) {
+      if (error instanceof ChannelNotFoundError) continue;
+      failures++;
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       logger.warn(
@@ -1251,10 +1257,14 @@ export async function getMeta(
     };
   }
 
-  logger.error(
-    { candidates: candidates.length, type, id },
-    'all candidate addons failed for meta request'
-  );
+  if (failures > 0) {
+    logger.error(
+      { candidates: candidates.length, failures, type, id },
+      'meta unavailable after addon failures'
+    );
+  } else {
+    logger.debug({ type, reason: 'channel_not_found' }, 'channel unavailable');
+  }
   return { success: false, data: null, errors };
 }
 

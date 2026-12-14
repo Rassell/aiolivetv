@@ -221,9 +221,13 @@ export class SettingsStore<TSections extends SectionSchemas> {
     await this.reload({ emit: false });
   }
 
-  async reload(options: { emit?: boolean } = {}): Promise<Set<string>> {
+  async reload(
+    options: { emit?: boolean; version?: number } = {}
+  ): Promise<Set<string>> {
     const emit = options.emit !== false;
     const previous = this.snapshot;
+    // A write during getAll must still be visible on the next version check.
+    const version = options.version ?? (await SettingsRepository.getVersion());
     const rows = await SettingsRepository.getAll();
     const stored = new Map<string, unknown>();
     for (const row of rows) {
@@ -233,9 +237,9 @@ export class SettingsStore<TSections extends SectionSchemas> {
         logger.warn({ key: row.key, error }, 'Ignoring invalid stored setting');
       }
     }
-    this.storedKeys = new Set(stored.keys());
     this.snapshot = this.buildSnapshot(stored);
-    this.version = await SettingsRepository.getVersion();
+    this.storedKeys = new Set(stored.keys());
+    this.version = version;
     if (!emit) return new Set();
     const changed = this.diffKeys(previous, this.snapshot);
     if (changed.size > 0) {
@@ -244,14 +248,22 @@ export class SettingsStore<TSections extends SectionSchemas> {
     return changed;
   }
 
-  async refreshIfChanged(): Promise<boolean> {
+  private refreshPending?: Promise<boolean>;
+
+  refreshIfChanged(): Promise<boolean> {
+    return (this.refreshPending ??= this.checkVersion().finally(() => {
+      this.refreshPending = undefined;
+    }));
+  }
+
+  private async checkVersion(): Promise<boolean> {
     const nextVersion = await SettingsRepository.getVersion();
     if (nextVersion === this.version) return false;
     logger.info(
       { currentVersion: this.version, nextVersion },
       'Detected changed settings version; reloading'
     );
-    await this.reload();
+    await this.reload({ version: nextVersion });
     return true;
   }
 

@@ -1,3 +1,4 @@
+import { ChannelNotFoundError, ErrorCode } from '../utils/constants.js';
 import {
   Addon,
   AddonCatalog,
@@ -402,8 +403,10 @@ export class Wrapper {
     const isGuide = Boolean(guideDate);
 
     const validator = (data: any): CatalogResponse => {
+      const noCache = data.cacheMaxAge === 0 ? { cacheMaxAge: 0 } : {};
       if (Array.isArray(data.metasDetailed)) {
         return {
+          ...noCache,
           metasDetailed: this.validateArray(
             data.metasDetailed,
             MetaSchema,
@@ -412,6 +415,7 @@ export class Wrapper {
         };
       }
       return {
+        ...noCache,
         metas: this.validateArray(
           data.metas ?? [],
           MetaPreviewSchema,
@@ -721,8 +725,14 @@ export class Wrapper {
       if (!res.ok) {
         if (this.addon.manifestUrl.includes('/builtins/live-tv/')) {
           const failure = (await res.json().catch(() => undefined)) as
-            | { error?: { message?: unknown } }
+            | { error?: { message?: unknown; code?: string } }
             | undefined;
+          if (
+            res.status === 404 &&
+            failure?.error?.code === ErrorCode.CHANNEL_NOT_FOUND
+          ) {
+            throw new ChannelNotFoundError();
+          }
           if (typeof failure?.error?.message === 'string') {
             throw new Error(`${res.status} - ${failure.error.message}`);
           }
@@ -750,6 +760,7 @@ export class Wrapper {
           }
           if (resource === 'catalog' && data && typeof data === 'object') {
             const catalog = data as CatalogResponse;
+            if (catalog.cacheMaxAge === 0) return false;
             return (
               (catalog.metas?.length ?? 0) > 0 ||
               (catalog.metasDetailed?.length ?? 0) > 0
@@ -781,9 +792,9 @@ export class Wrapper {
         preset_id: this.addon.preset.type,
         url_overridden: this.isUrlOverridden(),
         addon_instance_hash: hmac(this.manifestUrl),
-        status: 'error',
-        error_stage,
-        error_kind,
+        ...(error instanceof ChannelNotFoundError
+          ? { status: 'empty' as const, result_count: 0 }
+          : { status: 'error' as const, error_stage, error_kind }),
         latency_ms: Date.now() - started,
       });
       throw error;

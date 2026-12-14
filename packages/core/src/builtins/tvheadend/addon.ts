@@ -1,5 +1,5 @@
 import type { Manifest, Meta, MetaPreview, Stream } from '../../db/index.js';
-import { TV_TYPE } from '../../utils/constants.js';
+import { TV_TYPE, ChannelNotFoundError } from '../../utils/constants.js';
 import { Cache } from '../../utils/index.js';
 import { normalizeChannelGroup } from '../../utils/channelName.js';
 import { resolveNotWebReady } from '../../streams/web-readiness.js';
@@ -362,7 +362,7 @@ export class TvheadendAddon {
       loadTags(this.config),
     ]);
     const channel = findChannel(this.config, channels, decoded);
-    if (!channel) throw new Error(`Channel not found: ${decoded}`);
+    if (!channel) throw new ChannelNotFoundError();
     const encodedId = encodeChannelId(
       canonicalChannelId(apiBaseUrl(this.config), channel.uuid)
     );
@@ -394,7 +394,7 @@ export class TvheadendAddon {
       await loadChannels(this.config),
       decoded
     );
-    if (!channel) throw new Error(`Channel not found: ${decoded}`);
+    if (!channel) throw new ChannelNotFoundError();
 
     const playback = await buildPlaybackUrl(this.config, channel.uuid);
     const descriptionParts = [`TVHeadend · ${playback.mode}`];

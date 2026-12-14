@@ -18,6 +18,7 @@ export class DbError extends Error {
 }
 
 export function classifyPgError(err: unknown): DbErrorKind {
+  if (err instanceof DbError) return err.kind;
   const code = (err as { code?: string } | undefined)?.code;
   if (code === '23505') return 'unique-violation';
   if (code === '23503') return 'fk-violation';

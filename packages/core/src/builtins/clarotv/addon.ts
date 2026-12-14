@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import type { Manifest, Meta, MetaPreview } from '../../db/index.js';
-import { APIError, ErrorCode, TV_TYPE } from '../../utils/constants.js';
+import {
+  APIError,
+  ErrorCode,
+  TV_TYPE,
+  ChannelNotFoundError,
+} from '../../utils/constants.js';
 import { Cache, decodeHtmlEntities, makeRequest } from '../../utils/index.js';
 import { normalizeChannelGroup } from '../../utils/channelName.js';
 import {
@@ -413,7 +418,7 @@ export class ClaroTvAddon {
     const channelId = decodeChannelId(id);
     const channels = await loadChannels(this.config);
     const channel = channels.find((item) => item.id === channelId);
-    if (!channel) throw new Error(`Channel not found: ${channelId}`);
+    if (!channel) throw new ChannelNotFoundError();
 
     const guideDate = resolveGuideDate();
     const schedulesByChannel = await loadSchedulesForUtcDay(

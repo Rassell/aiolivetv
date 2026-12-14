@@ -376,6 +376,13 @@ router.post(
         return { validatedUserData, channelOrder, configuredMappings, aio };
       });
       if (prepared === 'deadline') {
+        logger.warn(
+          {
+            reason: 'initialisation_timeout',
+            durationMs: Date.now() - scanStartedAt,
+          },
+          'channel scan stopped'
+        );
         respond(
           503,
           createResponse({
@@ -391,6 +398,7 @@ router.post(
       }
       const { validatedUserData, channelOrder, configuredMappings, aio } =
         prepared;
+      const preparedAt = Date.now();
       const configuredById = new Map(
         configuredMappings.map((mapping) => [mapping.id, mapping])
       );
@@ -462,6 +470,7 @@ router.post(
       const sources = new Map<string, SourceDiagnostic>();
       const todayUtc = new Date().toISOString().slice(0, 10);
       let scanTruncated = false;
+      const stopReasons = new Set<string>();
       let matchingTruncated = false;
       let matchingPairs = 0;
       const matchingCheckpoint = async (yieldToRequests = false) => {
@@ -559,7 +568,8 @@ router.post(
         const foundKeys = new Set<string>();
         const errors: string[] = [];
         const skippedCatalogs: string[] = [];
-        const markTruncated = (reason: string) => {
+        const markTruncated = (code: string, reason: string) => {
+          stopReasons.add(code);
           scanTruncated = true;
           diagnostic.truncated = true;
           errors.push(reason);
@@ -609,13 +619,17 @@ router.post(
           const seenCatalogItems = new Set<string>();
           while (true) {
             if (res.destroyed) {
-              markTruncated(`${catalog.id}: channel scan cancelled`);
+              markTruncated(
+                'client_disconnected',
+                `${catalog.id}: channel scan cancelled`
+              );
               stopped = true;
               break;
             }
             page++;
             if (!alternativesFor && page > MAX_CATALOG_PAGES) {
               markTruncated(
+                'pagination_limit',
                 `${catalog.id}: reached the ${MAX_CATALOG_PAGES} page scan limit; more channels may be available`
               );
               break;
@@ -633,10 +647,9 @@ router.post(
               extras || undefined
             );
             if (response === 'deadline') {
-              scanTruncated = true;
-              diagnostic.truncated = true;
-              errors.push(
-                `${catalog.id}: stopped at the ${Math.round(scanBudgetMs / 1000)}s scan time limit (page ${page})`
+              markTruncated(
+                'source_scan_deadline',
+                `${catalog.id}: stopped at the ${Math.round((sourceScanDeadline - scanStartedAt) / 1000)}s scan time limit (page ${page})`
               );
               stopped = true;
               break;
@@ -653,6 +666,12 @@ router.post(
                 `${catalog.id}${page > 1 ? ` (page ${page})` : ''}: ${catalogErrorMessage(response)}`
               );
               break;
+            }
+            if (response.errors?.length) {
+              markTruncated(
+                'partial_source',
+                `${catalog.id}: ${catalogErrorMessage(response)}`
+              );
             }
             const items = catalogPageItems(response);
             let added = 0;
@@ -702,6 +721,7 @@ router.post(
                 skip + items.length >= MAX_CHANNELS_PER_CATALOG)
             ) {
               markTruncated(
+                'candidate_limit',
                 `${catalog.id}: reached the ${maxCandidates} candidate scan limit; more channels may be available`
               );
               break;
@@ -794,20 +814,7 @@ router.post(
           if (!candidates.has(key)) candidates.set(key, candidate);
         }
       }
-      logger.info(
-        {
-          durationMs: Date.now() - scanStartedAt,
-          budgetMs: scanBudgetMs || null,
-          truncated: scanTruncated,
-          candidates: candidates.size,
-          sources: [...sources.values()].map((source) => ({
-            name: source.name,
-            ok: source.ok,
-            durationMs: source.durationMs,
-          })),
-        },
-        'channel scan complete'
-      );
+      const scannedAt = Date.now();
 
       for (const entry of aio.getInitialisationErrors()) {
         const instanceId = entry.addon.instanceId;
@@ -1314,6 +1321,30 @@ router.post(
       const sortedVisibleChannels = sortLiveCatalogItems(visibleChannels, {
         channelOrder,
       });
+      const finishedAt = Date.now();
+      const diagnostics = [...sources.values()];
+      if (matchingTruncated) stopReasons.add('matching_limit');
+      if (diagnostics.some((source) => !source.ok))
+        stopReasons.add('source_error');
+      logger.info(
+        {
+          durationMs: finishedAt - scanStartedAt,
+          preparationMs: preparedAt - scanStartedAt,
+          inventoryMs: scannedAt - preparedAt,
+          processingMs: finishedAt - scannedAt,
+          cachedInventory: Boolean(cachedInventory),
+          budgetMs: scanBudgetMs || null,
+          truncated: scanTruncated,
+          stopReasons: [...stopReasons],
+          candidates: candidates.size,
+          sources: diagnostics.map(({ name, ok, durationMs }) => ({
+            name,
+            ok,
+            durationMs,
+          })),
+        },
+        'channel scan complete'
+      );
       respond(
         200,
         createResponse({

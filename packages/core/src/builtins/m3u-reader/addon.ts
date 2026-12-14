@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { Manifest, Meta, MetaPreview, Stream } from '../../db/index.js';
-import { TV_TYPE } from '../../utils/constants.js';
+import { TV_TYPE, ChannelNotFoundError } from '../../utils/constants.js';
 import { resolveNotWebReady } from '../../streams/web-readiness.js';
 import {
   CHANNEL_ID_PREFIX,
@@ -19,7 +19,6 @@ import {
 } from '../live-tv/epg.js';
 import { parseM3u, parseM3uEpgUrls, type M3uEntry } from './parser.js';
 import { normalizeChannelGroup } from '../../utils/channelName.js';
-import { APIError, ErrorCode } from '../../utils/constants.js';
 import { compareChannelOrder } from '../../main/channelMappings.js';
 
 const SOURCE_CACHE_TTL_MS = 300_000;
@@ -193,11 +192,7 @@ export class M3uAddon {
       channelId
     )?.[0];
     if (!entry)
-      throw new APIError(
-        ErrorCode.BAD_REQUEST,
-        404,
-        'Channel not found in this playlist'
-      );
+      throw new ChannelNotFoundError('Channel not found in this playlist');
     return {
       id: id.split(':epg:', 1)[0],
       type: TV_TYPE,

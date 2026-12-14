@@ -1050,6 +1050,13 @@ async function validateParallelStreamResolution(core: CoreModule) {
       core.constants.TV_TYPE,
       'unavailable-channel'
     );
+    const requestsBefore = metaIds.length;
+    const unsupported = await fallback.getMeta(core.constants.TV_TYPE, 'foreign:missing');
+    assert(
+      !unsupported.success && !unsupported.data && unsupported.errors.length === 0 &&
+        metaIds.length === requestsBefore,
+      'unsupported IDs must not reach any metadata provider'
+    );
     assert(
       fallbackMeta.success &&
         fallbackMeta.data?.name === 'Saved channel' &&
@@ -1423,7 +1430,23 @@ async function validateGuideChoicesAndPersistence(
   };
   try {
     await assertStoredClean(saved.uuid);
+    const db = core.getDb();
+    const activity = async () => (await db.one<{ accessed_at: string | Date }>(
+      core.sql`SELECT accessed_at FROM users WHERE uuid = ${saved.uuid}`
+    )).accessed_at;
+    await db.exec(core.sql`UPDATE users SET accessed_at = ${db.intervalAgo(1, 'days')} WHERE uuid = ${saved.uuid}`);
+    const previous = await activity();
+    await core.UserRepository.getUser(saved.uuid, 'invalid-password').then(
+      () => { throw new Error('invalid password accepted'); },
+      (error) => assert(error.code === 'USER_INVALID_DETAILS', 'expected invalid credentials')
+    );
+    assert(String(await activity()) === String(previous), 'failed logins must not extend user activity');
     const restored = await core.UserRepository.getRawUser(saved.uuid, password);
+    assert(String(await activity()) !== String(previous), 'successful reads must renew stale activity');
+    await db.exec(core.sql`UPDATE users SET accessed_at = ${db.intervalAgo(10, 'seconds')} WHERE uuid = ${saved.uuid}`);
+    const recent = await activity();
+    await core.UserRepository.getUser(saved.uuid, password);
+    assert(String(await activity()) === String(recent), 'recent activity must not be rewritten');
     assert(
       restored?.channelMappings?.[0].epgSource?.channelId === alternateId,
       'guide choice must survive UserData persistence'
@@ -1560,6 +1583,17 @@ async function validateSports(
     authorization: `Basic ${Buffer.from(`${saved.uuid}:${password}`).toString('base64')}`,
   };
   const stremio = `${internalBase}/stremio/${saved.uuid}/${encodeURIComponent(saved.encryptedPassword)}`;
+  const db = core.getDb();
+  const read = db.maybeOne;
+  try {
+    db.maybeOne = async () => {
+      throw new core.DbError('connection', 'simulated database outage');
+    };
+    const unavailable = await fetch(`${stremio}/manifest.json`);
+    assert(unavailable.status === 503, 'a database outage must not be treated as invalid credentials');
+  } finally {
+    db.maybeOne = read;
+  }
   const catalog = (id: string, extras = '') =>
     json<import('../packages/core/dist/index.js').CatalogResponse>(
       `${stremio}/catalog/tv/${id}${extras ? `/${extras}` : ''}.json`
@@ -1813,6 +1847,22 @@ async function main() {
     builtinServer.on('request', createBuiltinHandler(core));
     await core.initDb(process.env.DATABASE_URI!);
     await core.initialiseConfig();
+    const version = core.SettingsRepository.getVersion;
+    let checks = 0;
+    try {
+      core.SettingsRepository.getVersion = async () => {
+        checks++;
+        throw new Error('simulated database outage');
+      };
+      const results = await Promise.allSettled(
+        Array.from({ length: 50 }, () => core.refreshConfigIfChanged())
+      );
+      assert(checks === 1 && results.every((r) => r.status === 'rejected'), 'concurrent settings checks must share failures');
+    } finally {
+      core.SettingsRepository.getVersion = version;
+    }
+    await core.refreshConfigIfChanged();
+    assert(!core.decryptString('malformed').success, 'invalid encrypted input must be rejected');
 
     const deps = {
       AIOStreams: core.AIOStreams,
@@ -1832,6 +1882,16 @@ async function main() {
     const { default: app } = await import('../packages/server/src/app.js');
     builtinServer.removeAllListeners('request');
     builtinServer.on('request', app);
+    const db = core.getDb();
+    const ping = db.ping;
+    try {
+      db.ping = async () => { throw new Error('simulated database outage'); };
+      const live = await fetch(`${internalBase}/healthz`);
+      const ready = await fetch(`${internalBase}/api/v${core.constants.API_VERSION}/health`);
+      assert(live.status === 200 && ready.status === 503, 'liveness must survive database outages');
+    } finally {
+      db.ping = ping;
+    }
     await validateSports(sourceBase, internalBase, core);
     console.log('Live TV E2E: todos os checks passaram.');
   } finally {

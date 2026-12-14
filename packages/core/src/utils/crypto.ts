@@ -120,25 +120,32 @@ export function decryptString(data: string, secretKey?: Buffer): Response {
   if (!secretKey) {
     secretKey = Buffer.from(appConfig.bootstrap.secretKey, 'hex');
   }
+  let stage = 'crypto_invalid_format';
   try {
-    if (!isEncrypted(data)) {
-      throw new Error('The data was not in an expected encrypted format');
-    }
     const json = JSON.parse(fromUrlSafeBase64(data));
+    if (!['aioEncrypt', 'a'].includes(json.type || json.t)) throw new Error();
     const iv = Buffer.from(json.iv || json.i, 'base64');
     const encrypted = Buffer.from(json.encrypted || json.e, 'base64');
+    if (iv.length !== 16 || !encrypted.length || encrypted.length % 16 !== 0) {
+      throw new Error();
+    }
+    stage = 'crypto_decryption_failed';
     const decrypted = decryptData(secretKey, encrypted, iv);
+    stage = 'crypto_decompression_failed';
     const decompressed = decompressData(decrypted);
     return {
       success: true,
       data: decompressed,
       error: null,
     };
-  } catch (error: any) {
-    logger.error(`Failed to decrypt data: ${error.message}`);
+  } catch {
+    logger.warn({ reason: stage }, 'Failed to decrypt data');
     return {
       success: false,
-      error: error.message,
+      error:
+        stage === 'crypto_invalid_format'
+          ? 'Invalid encrypted format'
+          : 'Failed to decrypt data',
       data: null,
     };
   }

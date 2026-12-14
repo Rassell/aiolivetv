@@ -222,7 +222,9 @@ async function fetchSelectedGuidePages(
     ),
     cacheable:
       inventory.cacheable !== false &&
-      results.every((result) => result.success),
+      results.every(
+        (result) => result.success && !('error' in result && result.error)
+      ),
   };
 }
 
@@ -326,10 +328,20 @@ export async function fetchRawCatalogItems(
       },
       'received catalog'
     );
-    if (catalog.metasDetailed) {
-      return { success: true, items: [], metasDetailed: catalog.metasDetailed };
-    }
-    return { success: true, items: catalog.metas ?? [] };
+    const partial = catalog.cacheMaxAge === 0 && addon.preset.type === 'xtream';
+    return {
+      success: true,
+      items: catalog.metasDetailed ? [] : (catalog.metas ?? []),
+      metasDetailed: catalog.metasDetailed,
+      ...(partial
+        ? {
+            error: {
+              title: 'Partial Xtream catalog',
+              description: 'Some Xtream categories could not be loaded.',
+            },
+          }
+        : {}),
+    };
   } catch (error) {
     return {
       success: false,
@@ -412,6 +424,7 @@ async function fetchAllLiveCatalogPages(
       if (page === 1) return result;
       break;
     }
+    firstError ??= result.error;
     const batch = result.metasDetailed?.length
       ? result.metasDetailed
       : result.items;
@@ -1119,7 +1132,9 @@ export async function getMergedCatalog(
         fetched: result.metasDetailed?.length || result.items.length,
         success: true,
         skipped: false,
-        cacheable: !('cacheable' in result) || result.cacheable !== false,
+        cacheable:
+          !result.error &&
+          (!('cacheable' in result) || result.cacheable !== false),
         error: result.error,
       };
     }
@@ -1329,7 +1344,7 @@ export async function getCatalog(
         ),
         parsedExtras.genre
       ),
-      errors: [],
+      errors: result.error ? [result.error] : [],
     };
   }
 
@@ -1381,6 +1396,6 @@ export async function getCatalog(
             !modification?.shuffle && !modification?.reverse
           )
         : catalog,
-    errors: [],
+    errors: result.error ? [result.error] : [],
   };
 }
