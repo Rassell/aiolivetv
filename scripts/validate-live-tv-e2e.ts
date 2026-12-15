@@ -3,6 +3,7 @@
  * Run from repo root: pnpm validate:live-tv
  */
 import { createServer, type Server } from 'node:http';
+import { pbkdf2Sync } from 'node:crypto';
 
 process.env.HTTP_ALLOW_PRIVATE_URLS ??= 'true';
 
@@ -1847,6 +1848,12 @@ async function main() {
     builtinServer.on('request', createBuiltinHandler(core));
     await core.initDb(process.env.DATABASE_URI!);
     await core.initialiseConfig();
+    const legacySalt = '$2b$10$abcdefghijklmnopqrstuu';
+    const legacyKey = pbkdf2Sync('fixture', Buffer.from(legacySalt, 'hex'), 100000, 32, 'sha512');
+    const restoredKey = await core.deriveKey('fixture', legacySalt);
+    assert(restoredKey.key.equals(legacyKey), 'legacy configurations must retain their original key');
+    const [first, second] = await Promise.all([core.deriveKey('fixture'), core.deriveKey('fixture')]);
+    assert(!first.key.equals(second.key), 'new configurations must have independent salts');
     const version = core.SettingsRepository.getVersion;
     let checks = 0;
     try {

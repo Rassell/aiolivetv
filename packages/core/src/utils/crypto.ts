@@ -4,16 +4,18 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
-  pbkdf2Sync,
+  pbkdf2,
   randomUUID,
 } from 'crypto';
 import { genSalt, hash, compare } from 'bcrypt';
+import { promisify } from 'node:util';
 import { deflateSync, inflateSync } from 'zlib';
 import { createLogger } from '../logging/logger.js';
 import { fromUrlSafeBase64, toUrlSafeBase64 } from './general.js';
 const logger = createLogger('crypto');
 
 const saltRounds = 10;
+const deriveAsync = promisify(pbkdf2);
 
 export const compressData = (data: string): Buffer => {
   return deflateSync(Buffer.from(data, 'utf-8'), {
@@ -187,8 +189,10 @@ export async function deriveKey(
   password: string,
   salt?: string
 ): Promise<{ key: Buffer; salt: string }> {
-  salt = salt || (await genSalt(saltRounds));
-  const key = pbkdf2Sync(
+  // New salts must be hex. Preserve the exact legacy decoding on reads so
+  // old configurations can still be opened and re-keyed on password change.
+  salt ??= randomBytes(16).toString('hex');
+  const key = await deriveAsync(
     Buffer.from(password, 'utf-8'),
     Buffer.from(salt, 'hex'),
     100000,
