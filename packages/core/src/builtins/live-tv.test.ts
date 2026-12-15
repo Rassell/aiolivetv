@@ -1,4 +1,5 @@
 import { gzipSync } from 'node:zlib';
+import { Response as HttpResponse } from 'undici';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UserData } from '../db/index.js';
 
@@ -676,6 +677,46 @@ https://example.com/d.m3u8`);
     expect(second[0]).toMatchObject({ name: 'BBC One', genres: ['News'] });
     expect(await new M3uAddon(config).getCatalog(0, 'NEWS HD')).toEqual(second);
     expect(makeRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares refreshes but never serves stale playback or extends the maximum age', async () => {
+    const sourceUrl = 'https://example.com/refresh.m3u';
+    const addon = new M3uAddon({ sourceUrl, timeout: 1000 });
+    vi.mocked(makeRequest)
+      .mockResolvedValueOnce(
+        sourceResponse(
+          '#EXTM3U\n#EXTINF:-1 tvg-id="bbc",BBC One\nhttps://example.com/live'
+        )
+      )
+      .mockRejectedValue(new Error('offline'));
+    const catalog = await addon.getCatalog();
+    clearM3uSourceCache(sourceUrl, true);
+    await Promise.all([
+      expect(addon.getCatalog()).resolves.toEqual(catalog),
+      expect(addon.getStreams(catalog[0].id)).rejects.toThrow(),
+    ]);
+    expect(makeRequest).toHaveBeenCalledTimes(2);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1_800_001);
+    try {
+      await expect(addon.getCatalog()).rejects.toThrow();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('drops previous metadata on authorization denial', async () => {
+    const sourceUrl = 'https://example.com/private.m3u';
+    const addon = new M3uAddon({ sourceUrl, timeout: 1000 });
+    vi.mocked(makeRequest)
+      .mockResolvedValueOnce(
+        sourceResponse('#EXTM3U\n#EXTINF:-1,BBC\nhttps://example.com/live')
+      )
+      .mockResolvedValueOnce(new HttpResponse(null, { status: 403 }))
+      .mockRejectedValueOnce(new Error('offline'));
+    await addon.getCatalog();
+    clearM3uSourceCache(sourceUrl, true);
+    await expect(addon.getCatalog()).rejects.toThrow(/403/);
+    await expect(addon.getCatalog()).rejects.toThrow(/Could not fetch/);
   });
 
   it('reloads an expired M3U source and retries failed downloads', async () => {

@@ -1,4 +1,6 @@
-import { gunzipSync } from 'node:zlib';
+import { gunzip } from 'node:zlib';
+import { promisify } from 'node:util';
+import { SsrfError } from '../../utils/ssrf.js';
 import { z } from 'zod';
 import { APIError, ErrorCode } from '../../utils/constants.js';
 import {
@@ -15,6 +17,96 @@ export const MAX_LIVE_TV_SOURCE_BYTES = 50 * 1024 * 1024;
 
 /** Input-byte budget, not an exact measurement of parsed objects' heap usage. */
 const MAX_CACHED_SOURCE_BYTES = 100 * 1024 * 1024;
+const decompress = promisify(gunzip);
+const FRESH_MS = 300_000;
+const MAX_AGE_MS = 30 * 60_000;
+
+class TemporarySourceError extends APIError {}
+
+// Keep parsed sources read-only. Only metadata callers may opt into a bounded
+// fallback; playback and EPG URL discovery always require a fresh source.
+export function parsedSourceCache<T>() {
+  const entries = new Map<
+    string,
+    {
+      data: T;
+      freshUntil: number;
+      expiresAt: number;
+      sourceBytes: number;
+    }
+  >();
+  const pending = new Map<string, Promise<T>>();
+
+  function clear(url?: string, refresh = false) {
+    for (const [key, entry] of entries) {
+      if (url && !key.endsWith(`\0${url}`)) continue;
+      if (refresh) entry.freshUntil = 0;
+      else entries.delete(key);
+    }
+    if (!refresh) {
+      for (const key of pending.keys()) {
+        if (!url || key.endsWith(`\0${url}`)) pending.delete(key);
+      }
+    }
+  }
+
+  async function load(
+    config: LiveTvSourceConfig,
+    namespace: string,
+    parse: (text: string) => T | Promise<T>,
+    allowStale?: (data: T) => boolean
+  ): Promise<T> {
+    trimSourceCache(entries);
+    const key = `${namespace}\0${config.maxBytes ?? MAX_LIVE_TV_SOURCE_BYTES}\0${config.sourceUrl}`;
+    const entry = entries.get(key);
+    if (entry && entry.freshUntil > Date.now()) return entry.data;
+    let request = pending.get(key);
+    if (!request) {
+      const next = fetchSourceText(config)
+        .then(async (text) => {
+          const data = await parse(text);
+          if (pending.get(key) === next) {
+            const now = Date.now();
+            entries.set(key, {
+              data,
+              freshUntil: now + FRESH_MS,
+              expiresAt: now + MAX_AGE_MS,
+              sourceBytes: Buffer.byteLength(text),
+            });
+            trimSourceCache(entries, now);
+          }
+          return data;
+        })
+        .catch((error) => {
+          if (
+            pending.get(key) === next &&
+            !(error instanceof TemporarySourceError)
+          )
+            entries.delete(key);
+          throw error;
+        })
+        .finally(() => {
+          if (pending.get(key) === next) pending.delete(key);
+        });
+      pending.set(key, next);
+      request = next;
+    }
+    try {
+      return await request;
+    } catch (error) {
+      if (
+        error instanceof TemporarySourceError &&
+        entry &&
+        entries.get(key) === entry &&
+        entry.expiresAt > Date.now() &&
+        allowStale?.(entry.data)
+      )
+        return entry.data;
+      throw error;
+    }
+  }
+  return { clear, load };
+}
 
 export function trimSourceCache<
   T extends { expiresAt: number; sourceBytes: number },
@@ -90,16 +182,22 @@ export async function fetchSourceText(
   const response = await makeRequest(config.sourceUrl, {
     timeout: config.timeout,
   }).catch((error: unknown) => {
-    if (error instanceof APIError) throw error;
+    if (error instanceof APIError || error instanceof SsrfError) throw error;
     const hostname = new URL(config.sourceUrl).hostname;
-    throw new APIError(
+    throw new TemporarySourceError(
       ErrorCode.INTERNAL_SERVER_ERROR,
       502,
       `Could not fetch source from ${hostname}. Check that the source is available, its hostname resolves, and the instance can reach it.`
     );
   });
   if (!response.ok) {
-    throw new APIError(
+    await response.body?.cancel().catch(() => undefined);
+    const Failure =
+      response.status === 429 ||
+      (response.status >= 500 && response.status < 600)
+        ? TemporarySourceError
+        : APIError;
+    throw new Failure(
       ErrorCode.INTERNAL_SERVER_ERROR,
       502,
       `Source returned HTTP ${response.status}. Check the source URL and access requirements.`
@@ -124,7 +222,13 @@ export async function fetchSourceText(
   let bytes = 0;
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await reader.read().catch(() => {
+        throw new TemporarySourceError(
+          ErrorCode.INTERNAL_SERVER_ERROR,
+          502,
+          'Source download interrupted'
+        );
+      });
       if (done) break;
       bytes += value.byteLength;
       if (bytes > maxBytes) {
@@ -138,7 +242,7 @@ export async function fetchSourceText(
     try {
       decoded =
         source[0] === 0x1f && source[1] === 0x8b
-          ? gunzipSync(source, { maxOutputLength: maxBytes })
+          ? await decompress(source, { maxOutputLength: maxBytes })
           : source;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE')

@@ -18,18 +18,15 @@ import {
   CHANNEL_ID_PREFIX,
   decodeChannelId,
   encodeChannelId,
-  fetchSourceText,
   LiveTvSourceConfig,
   LiveTvSourceConfigSchema,
-  trimSourceCache,
+  parsedSourceCache,
 } from '../live-tv/shared.js';
 import {
   parseXmltvData,
   buildProgramsByChannelId,
   type XmltvData,
 } from './parser.js';
-
-const SOURCE_CACHE_TTL_MS = 300_000;
 
 /**
  * Parsed guides are kept in this process only. A whole country guide is far
@@ -40,24 +37,8 @@ const SOURCE_CACHE_TTL_MS = 300_000;
  * get/set, which would deep-copy the whole guide per catalog page. The parsed
  * data is treated as read-only instead.
  */
-const parsedSources = new Map<
-  string,
-  { data: XmltvData; expiresAt: number; sourceBytes: number }
->();
-const inflightSources = new Map<string, Promise<XmltvData>>();
-
-/** Drop parsed guides held by this process (used by tests). */
-export function clearXmltvSourceCache(sourceUrl?: string) {
-  if (sourceUrl) {
-    for (const key of parsedSources.keys()) {
-      if (key === sourceUrl || key.endsWith(`:${sourceUrl}`))
-        parsedSources.delete(key);
-    }
-    return;
-  }
-  parsedSources.clear();
-  inflightSources.clear();
-}
+const parsedSources = parsedSourceCache<XmltvData>();
+export const clearXmltvSourceCache = parsedSources.clear;
 
 export interface XmltvReaderOptions {
   /** Keep provider-specific normalization out of the generic reader cache. */
@@ -69,36 +50,22 @@ export async function loadXmltv(
   config: LiveTvSourceConfig,
   options?: XmltvReaderOptions
 ): Promise<XmltvData> {
-  trimSourceCache(parsedSources);
-  const cacheKey = options
-    ? `${options.cacheNamespace}:${config.sourceUrl}`
-    : config.sourceUrl;
-  const cached = parsedSources.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return cached.data;
-  if (cached) parsedSources.delete(cacheKey);
-
-  // Concurrent catalog/meta requests for the same guide share one download.
-  const pending = inflightSources.get(cacheKey);
-  if (pending) return pending;
-
-  const load = (async () => {
-    const text = await fetchSourceText(config);
-    const parsed = hydrateXmltvData(await parseXmltvData(text));
-    const data = options ? options.transform(parsed) : parsed;
-    parsedSources.set(cacheKey, {
-      data,
-      expiresAt: Date.now() + SOURCE_CACHE_TTL_MS,
-      sourceBytes: Buffer.byteLength(text),
-    });
-    trimSourceCache(parsedSources);
-    return data;
-  })();
-  inflightSources.set(cacheKey, load);
-  try {
-    return await load;
-  } finally {
-    inflightSources.delete(cacheKey);
-  }
+  return parsedSources.load(
+    config,
+    options?.cacheNamespace ?? 'xmltv',
+    async (text) => {
+      const parsed = hydrateXmltvData(await parseXmltvData(text));
+      return options ? options.transform(parsed) : parsed;
+    },
+    (data) =>
+      data.channels.some((channel) =>
+        programsForChannel(data, channel.id).some(
+          (p) =>
+            Date.parse(p.endTime) + config.timeShiftMinutes * 60_000 >
+            Date.now()
+        )
+      )
+  );
 }
 
 function hydrateXmltvData(data: XmltvData): XmltvData {

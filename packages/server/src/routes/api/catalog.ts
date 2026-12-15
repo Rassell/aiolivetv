@@ -353,15 +353,15 @@ router.post(
             const countries = preset.options.countries ?? [guide ? 'gb' : 'uk'];
             if (Array.isArray(countries))
               for (const country of countries) {
-                if (guide) clearXmltvSourceCache(iptvEpgSourceUrl(country));
-                else clearM3uSourceCache(iptvOrgSourceUrl(country));
+                if (guide) clearXmltvSourceCache(iptvEpgSourceUrl(country), true);
+                else clearM3uSourceCache(iptvOrgSourceUrl(country), true);
               }
           }
           if (typeof preset.options.sourceUrl !== 'string') continue;
           if (preset.type === 'm3u')
-            clearM3uSourceCache(preset.options.sourceUrl);
+            clearM3uSourceCache(preset.options.sourceUrl, true);
           if (preset.type === 'xmltv')
-            clearXmltvSourceCache(preset.options.sourceUrl);
+            clearXmltvSourceCache(preset.options.sourceUrl, true);
         }
       }
       const prepared = await withinScanBudget(async () => {
