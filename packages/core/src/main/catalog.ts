@@ -316,7 +316,7 @@ export async function fetchRawCatalogItems(
       actualType,
       catalogId,
       extrasString,
-      { bypassCache: ctx.options?.bypassCatalogCache }
+      { bypassCache: ctx.options?.bypassCatalogCache, signal: ctx.options?.scanSignal }
     );
     logger.debug(
       {

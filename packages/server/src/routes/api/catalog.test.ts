@@ -27,6 +27,7 @@ const fixture = vi.hoisted(() => {
     initialiseDelayMs: 0,
     initialiseFailure: false,
     slowCatalogMs: 0,
+    scanSignal: undefined as AbortSignal | undefined,
     additionalSources: 0,
     active: 0,
     peak: 0,
@@ -147,6 +148,9 @@ vi.mock('@aiolivetv/core', async () => {
           (fixture.hybridGuide && resource === 'stream')
         : resource === 'stream',
     AIOStreams: class {
+      constructor(_data: unknown, options?: { scanSignal?: AbortSignal }) {
+        fixture.scanSignal = options?.scanSignal;
+      }
       async initialise() {
         if (fixture.initialiseDelayMs)
           await new Promise((resolve) =>
@@ -716,6 +720,7 @@ describe('Channels prepared matching', () => {
     fixture.initialiseDelayMs = 70;
     fixture.slowCatalogMs = 70;
     const channels = await scan(false);
+    expect(fixture.scanSignal?.aborted).toBe(true);
     expect(channels.map((channel) => channel.id)).toEqual(['bbc', 'hbo']);
     expect(fixture.truncated).toBe(true);
   });

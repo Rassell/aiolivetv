@@ -147,7 +147,7 @@ export function validateAddon(ctx: AIOStreamsContext, addon: Addon): void {
 }
 
 export async function fetchManifests(ctx: AIOStreamsContext): Promise<void> {
-  const limit = ctx.options?.channelScan ? pLimit(4) : undefined;
+  const limit = ctx.options?.scanSignal ? pLimit(4) : undefined;
   ctx.manifests = Object.fromEntries(
     await Promise.all(
       ctx.addons.map(async (addon) => {
@@ -155,6 +155,7 @@ export async function fetchManifests(ctx: AIOStreamsContext): Promise<void> {
           validateAddon(ctx, addon);
           const fetchManifest = () =>
             new Wrapper(addon).getManifest({
+              signal: ctx.options?.scanSignal,
               timeout: ctx.options?.increasedManifestTimeout
                 ? appConfig.resources.timeouts.manifestIncreased
                 : undefined,
@@ -163,6 +164,7 @@ export async function fetchManifests(ctx: AIOStreamsContext): Promise<void> {
           const manifest = await (limit ? limit(fetchManifest) : fetchManifest());
           return [addon.instanceId, manifest];
         } catch (error: any) {
+          ctx.options?.scanSignal?.throwIfAborted();
           if (ctx.options?.skipFailedAddons !== false) {
             ctx.addonInitialisationErrors.push({
               addon: addon,

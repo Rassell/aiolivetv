@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 
 vi.mock('./index.js', () => ({
-  Cache: { getInstance: () => ({ get: vi.fn(), set: vi.fn() }) },
+  Cache: { getInstance: vi.fn(() => ({ get: vi.fn(), set: vi.fn() })) },
   HEADERS_FOR_IP_FORWARDING: [],
   INTERNAL_SECRET_HEADER: 'x-internal',
   maskSensitiveInfo: () => '***',
@@ -22,7 +22,7 @@ vi.mock('undici', async (original) => ({
 }));
 
 const { makeRequest } = await import('./http.js');
-const { fetch } = await import('undici');
+const { fetch, Response } = await import('undici');
 beforeEach(() => {
   vi.mocked(fetch).mockReset();
 });
@@ -59,3 +59,35 @@ it('preserves unrelated network errors', async () => {
     makeRequest('https://example.com', { timeout: 1000 })
   ).rejects.toBe(error);
 });
+
+it('passes cancellation to the active transport', async () => {
+  const controller = new AbortController();
+  vi.mocked(fetch).mockImplementationOnce(async (_, init) => {
+    controller.abort();
+    init!.signal!.throwIfAborted();
+    return new Response();
+  });
+  await expect(makeRequest('https://example.test/', {
+    timeout: 5000, signal: controller.signal,
+  })).rejects.toMatchObject({ name: 'AbortError' });
+});
+
+it.each(['60', new Date(Date.now() + 60000).toUTCString()])(
+  'respects Retry-After %s only for equivalent requests', async (retry) => {
+    const { Cache } = await import('./index.js');
+    const state = new Map<string, number>();
+    const cache = vi.mocked(Cache.getInstance).mock.results[0].value;
+    cache.set.mockImplementation((key: string, value: number) => state.set(key, value));
+    cache.get.mockImplementation((key: string) => key.startsWith('retry:') ? state.get(key) : undefined);
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, {
+      status: 429, headers: { 'Retry-After': retry },
+    })).mockResolvedValue(new Response());
+    const request = (authorization: string) => makeRequest('https://example.test/', {
+      timeout: 1000, headers: { authorization },
+    });
+    expect((await request('one')).status).toBe(429);
+    expect((await request('one')).status).toBe(429);
+    expect((await request('two')).status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  }
+);

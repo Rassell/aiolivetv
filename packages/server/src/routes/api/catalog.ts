@@ -295,6 +295,10 @@ router.post(
       res.write('\n');
     }, 5_000);
     const stopHeartbeat = () => clearInterval(heartbeat);
+    const scan = new AbortController();
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    const cancelScan = () => scan.abort();
+    res.once('close', cancelScan);
     res.once('close', stopHeartbeat);
     const respond = (
       status: number,
@@ -317,22 +321,22 @@ router.post(
         autoMatch && scanBudgetMs > 0
           ? scanStartedAt + Math.floor(scanBudgetMs * 0.8)
           : requestDeadline;
+      if (Number.isFinite(sourceScanDeadline)) {
+        deadlineTimer = setTimeout(cancelScan, Math.max(0, sourceScanDeadline - Date.now()));
+      }
       const withinScanBudget = async <T>(
         request: () => Promise<T>
       ): Promise<T | 'deadline'> => {
-        const remaining = sourceScanDeadline - Date.now();
-        if (remaining <= 0) return 'deadline';
-        if (!Number.isFinite(remaining)) return request();
-        let timer: NodeJS.Timeout | undefined;
+        if (scan.signal.aborted || Date.now() >= sourceScanDeadline) return 'deadline';
+        let stop!: () => void;
+        const cancelled = new Promise<'deadline'>((resolve) => {
+          stop = () => resolve('deadline');
+          scan.signal.addEventListener('abort', stop, { once: true });
+        });
         try {
-          return await Promise.race([
-            request(),
-            new Promise<'deadline'>((resolve) => {
-              timer = setTimeout(() => resolve('deadline'), remaining);
-            }),
-          ]);
+          return await Promise.race([cancelled, request()]);
         } finally {
-          clearTimeout(timer);
+          scan.signal.removeEventListener('abort', stop);
         }
       };
       const alternativesFor =
@@ -365,13 +369,13 @@ router.post(
           lenientAddons: true,
           bypassManifestCache: !alternativesFor,
         });
-        if (Date.now() >= sourceScanDeadline) return 'deadline' as const;
+        if (scan.signal.aborted || Date.now() >= sourceScanDeadline) return 'deadline' as const;
         const configuredMappings = validatedUserData.channelMappings ?? [];
         const channelOrder = validatedUserData.channelOrder;
         validatedUserData.channelMappings = undefined;
         validatedUserData.channelOrder = undefined;
         const aio = await new AIOStreams(validatedUserData, {
-          channelScan: true,
+          scanSignal: scan.signal,
           increasedManifestTimeout: true,
           bypassCatalogCache: req.body.refresh === true,
           bypassManifestCache: !alternativesFor,
@@ -381,7 +385,7 @@ router.post(
       if (prepared === 'deadline') {
         logger.warn(
           {
-            reason: 'initialisation_timeout',
+            reason: res.destroyed ? 'client_disconnected' : 'initialisation_timeout',
             durationMs: Date.now() - scanStartedAt,
           },
           'channel scan stopped'
@@ -651,7 +655,7 @@ router.post(
             );
             if (response === 'deadline') {
               markTruncated(
-                'source_scan_deadline',
+                res.destroyed ? 'client_disconnected' : 'source_scan_deadline',
                 `${catalog.id}: stopped at the ${Math.round((sourceScanDeadline - scanStartedAt) / 1000)}s scan time limit (page ${page})`
               );
               stopped = true;
@@ -806,6 +810,11 @@ router.post(
         return results;
       };
       const scanned = cachedInventory ?? (await scanSources());
+      clearTimeout(deadlineTimer);
+      if (res.destroyed) {
+        logger.debug({ reason: 'client_disconnected' }, 'channel scan stopped');
+        return;
+      }
       if (
         !cachedInventory &&
         !scanTruncated &&
@@ -1401,6 +1410,9 @@ router.post(
         next(apiError);
       }
     } finally {
+      clearTimeout(deadlineTimer);
+      res.off('close', cancelScan);
+      cancelScan();
       stopHeartbeat();
       res.off('close', stopHeartbeat);
     }

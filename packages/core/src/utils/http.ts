@@ -1,4 +1,5 @@
-﻿import {
+﻿import { createHash } from 'node:crypto';
+import {
   Cache,
   HEADERS_FOR_IP_FORWARDING,
   INTERNAL_SECRET_HEADER,
@@ -14,6 +15,7 @@ import {
   HeadersInit,
   ProxyAgent,
   RequestInit,
+  Response,
 } from 'undici';
 import { socksDispatcher } from 'fetch-socks';
 import { createLogger } from '../logging/logger.js';
@@ -59,6 +61,7 @@ export function makeUrlLogSafe(url: string) {
 
 export interface RequestOptions {
   timeout: number;
+  signal?: AbortSignal;
   method?: string;
   forwardIp?: string;
   ignoreRecursion?: boolean;
@@ -71,6 +74,11 @@ export interface RequestOptions {
 }
 
 export async function makeRequest(url: string, options: RequestOptions) {
+  const signals = [AbortSignal.timeout(options.timeout)];
+  if (options.signal) signals.push(options.signal);
+  if (options.rawOptions?.signal) signals.push(options.rawOptions.signal);
+  const signal = AbortSignal.any(signals);
+  signal.throwIfAborted();
   const urlObj = new URL(url);
 
   if (
@@ -120,6 +128,23 @@ export async function makeRequest(url: string, options: RequestOptions) {
     )
   ) {
     headers.delete('User-Agent');
+  }
+
+  // Honor provider backpressure without sleeping inside a client request.
+  // The full URL and effective headers distinguish accounts and regions.
+  const canDefer = (options.method ?? 'GET') === 'GET' && !options.body;
+  const rateKey = canDefer
+    ? 'retry:' + createHash('sha256')
+        .update(JSON.stringify([urlObj.href, [...headers], options.forceProxy]))
+        .digest('hex')
+    : undefined;
+  const resumeAt = rateKey ? await urlCount.get(rateKey) : undefined;
+  if (resumeAt && resumeAt > Date.now()) {
+    return new Response(null, {
+      status: 429,
+      statusText: 'Too Many Requests',
+      headers: { 'Retry-After': String(Math.ceil((resumeAt - Date.now()) / 1000)) },
+    });
   }
 
   // block recursive requests
@@ -176,6 +201,7 @@ export async function makeRequest(url: string, options: RequestOptions) {
 
   try {
     while (true) {
+      signal.throwIfAborted();
       if (protectFromSsrf) {
         await assertSafeOutboundUrl(currentUrl);
       }
@@ -187,9 +213,19 @@ export async function makeRequest(url: string, options: RequestOptions) {
         headers: headers,
         dispatcher: dispatcher,
         ...(protectFromSsrf ? { maxRedirections: 0 } : {}),
-        signal: AbortSignal.timeout(options.timeout),
+        signal,
       });
 
+      if (rateKey && response.status === 429) {
+        const value = response.headers.get('retry-after')?.trim();
+        const now = Date.now();
+        const until = !value ? now + 30_000 : /^\d+$/.test(value)
+          ? now + Number(value) * 1000 : Date.parse(value);
+        if (Number.isFinite(until) && until > now) {
+          const ttl = Math.min(86400, Math.ceil((until - now) / 1000));
+          await urlCount.set(rateKey, Math.min(until, now + ttl * 1000), ttl);
+        }
+      }
       if (!protectFromSsrf || !isRedirectStatus(response.status)) {
         return response;
       }

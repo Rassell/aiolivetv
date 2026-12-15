@@ -1,3 +1,4 @@
+import pLimit from 'p-limit';
 import { ChannelNotFoundError, ErrorCode } from '../utils/constants.js';
 import {
   Addon,
@@ -55,6 +56,8 @@ import {
 import { z } from 'zod';
 
 const logger = createLogger('wrappers');
+// Limit preview traffic across users; playback never queues behind scans.
+const scanRequests = pLimit(12);
 
 // `Cache.getInstance` accepts a lazy `maxSize` resolver so the per-resource
 // runtime-config override is honoured without reading it at module-load
@@ -184,6 +187,7 @@ export class Wrapper {
   }
 
   async getManifest(options?: {
+    signal?: AbortSignal;
     timeout?: number;
     bypassCache?: boolean;
   }): Promise<Manifest> {
@@ -225,6 +229,7 @@ export class Wrapper {
           appConfig.resources.background.timeout ??
           appConfig.userLimits.timeouts.maxTimeout;
         const res = await makeRequest(this.manifestUrl, {
+          signal: options?.signal,
           timeout: verifiesEpg
             ? Math.max(backgroundTimeout, timeout)
             : backgroundTimeout,
@@ -250,6 +255,7 @@ export class Wrapper {
         }
         return manifest.data;
       } catch (error: any) {
+        options?.signal?.throwIfAborted();
         if (!(error instanceof PossibleRecursiveRequestError)) {
           logger.error(
             { addon: this.getAddonName(this.addon), err: error.message },
@@ -269,6 +275,7 @@ export class Wrapper {
       requestFn,
       timeout,
       resourceName: 'manifest',
+      signal: options?.signal,
       cacher: manifestCache,
       cacheKey,
       cacheTtl: resolveTtl(
@@ -394,7 +401,7 @@ export class Wrapper {
     type: string,
     id: string,
     extras?: string,
-    options?: { bypassCache?: boolean }
+    options?: { bypassCache?: boolean; signal?: AbortSignal }
   ): Promise<CatalogResponse> {
     const guideDate = extras
       ? (new URLSearchParams(extras.replace(/^\//, '')).get('date') ??
@@ -452,7 +459,8 @@ export class Wrapper {
         headers: this.addon.headers,
         extras,
       }),
-      options?.bypassCache
+      options?.bypassCache,
+      options?.signal
     );
   }
 
@@ -580,6 +588,7 @@ export class Wrapper {
   }
 
   private async _request<T>(options: {
+    signal?: AbortSignal;
     requestFn: () => Promise<T>;
     timeout: number;
     resourceName: string;
@@ -600,7 +609,9 @@ export class Wrapper {
       bypassCache,
     } = options;
 
+    options.signal?.throwIfAborted();
     let doBackground =
+      !options.signal &&
       appConfig.resources.background.enabled &&
       !bypassCache &&
       !!cacher &&
@@ -629,7 +640,12 @@ export class Wrapper {
       return result;
     };
 
-    const requestPromise = processRequest();
+    const requestPromise = options.signal
+      ? scanRequests(() => {
+          options.signal!.throwIfAborted();
+          return processRequest();
+        })
+      : processRequest();
 
     if (!doBackground) {
       return await requestPromise;
@@ -689,12 +705,14 @@ export class Wrapper {
     cacher: Cache<string, T> | undefined,
     cacheTtl: number,
     cacheKey?: string,
-    bypassCache?: boolean
+    bypassCache?: boolean,
+    signal?: AbortSignal
   ) {
     const { type, id, extras } = params;
     const url = this.buildResourceUrl(resource, type, id, extras);
     const effectiveCacheKey = cacheKey || url;
     let doBackground =
+      !signal &&
       appConfig.resources.background.enabled &&
       !bypassCache &&
       !!cacher &&
@@ -718,6 +736,7 @@ export class Wrapper {
         : this.addon.timeout;
       const res = await makeRequest(url, {
         timeout,
+        signal,
         headers: this.addon.headers,
         forwardIp: this.addon.ip,
       });
@@ -747,6 +766,7 @@ export class Wrapper {
     const started = Date.now();
     try {
       const data = await this._request({
+        signal,
         requestFn,
         timeout,
         resourceName: resource,
