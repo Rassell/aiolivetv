@@ -261,6 +261,38 @@ describe('live TV sources', () => {
       101
     );
   });
+  it('explains transport failures without exposing the full source URL', async () => {
+    const { fetchSourceText } = await import('./live-tv/shared.js');
+    const config = {
+      sourceUrl: 'https://example.com/private/guide.xml?token=secret',
+      timeout: 1000,
+      timeShiftMinutes: 0,
+    };
+    const failure = (cause: unknown) =>
+      Object.assign(new TypeError('fetch failed'), { cause });
+    vi.mocked(makeRequest)
+      .mockRejectedValueOnce(
+        failure(Object.assign(new Error('lookup'), { code: 'ENOTFOUND' }))
+      )
+      .mockRejectedValueOnce(
+        failure(
+          Object.assign(new Error('certificate'), {
+            code: 'CERT_HAS_EXPIRED',
+          })
+        )
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('timed out'), { name: 'TimeoutError' })
+      );
+    const dnsError = await fetchSourceText(config).catch((error) => error);
+    expect(dnsError).toBeInstanceOf(Error);
+    expect((dnsError as Error).message).toContain('DNS resolution failed');
+    expect((dnsError as Error).message).not.toContain('/private/guide.xml');
+    await expect(fetchSourceText(config)).rejects.toThrow(
+      'TLS verification failed'
+    );
+    await expect(fetchSourceText(config)).rejects.toThrow('Request timed out');
+  });
   it('prunes all expired sources and bounds retained input bytes', async () => {
     const { trimSourceCache } = await import('./live-tv/shared.js');
     const entries = new Map([
@@ -695,6 +727,7 @@ https://example.com/d.m3u8`);
   });
 
   it('shares refreshes but never serves stale playback or extends the maximum age', async () => {
+    const { requireFreshSource } = await import('./live-tv/shared.js');
     const sourceUrl = 'https://example.com/refresh.m3u';
     const addon = new M3uAddon({ sourceUrl, timeout: 1000 });
     vi.mocked(makeRequest)
@@ -710,6 +743,10 @@ https://example.com/d.m3u8`);
       expect(addon.getCatalog()).resolves.toEqual(catalog),
       expect(addon.getStreams(catalog[0].id)).rejects.toThrow(),
     ]);
+    expect(await addon.getCatalog()).toEqual(catalog);
+    await expect(requireFreshSource(() => addon.getCatalog())).rejects.toThrow(
+      /Could not fetch/
+    );
     expect(await addon.getCatalog()).toEqual(catalog);
     expect(makeRequest).toHaveBeenCalledTimes(2);
     await expect(addon.getStreams(catalog[0].id)).rejects.toThrow();

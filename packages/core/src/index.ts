@@ -17,6 +17,7 @@ export {
   XmltvAddon,
   clearM3uSourceCache,
   clearXmltvSourceCache,
+  requireFreshSource,
   VivoTvAddon,
   MovistarTvAddon,
   TvpAddon,

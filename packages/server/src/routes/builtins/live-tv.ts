@@ -11,6 +11,7 @@ import {
   IptvOrgConfigSchema,
   IptvEpgConfigSchema,
   appConfig,
+  requireFreshSource,
   M3uAddon,
   XmltvAddon,
   SportsAddon,
@@ -43,6 +44,11 @@ import {
 import { getEncodedExtras } from '../../utils/stremioExtras.js';
 
 const router: Router = Router();
+
+router.use((req, _res, next) => {
+  if (req.get('X-AIOLiveTV-Fresh') === '1') requireFreshSource(next);
+  else next();
+});
 
 interface ResourceParams {
   encodedConfig: string;

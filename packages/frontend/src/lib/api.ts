@@ -321,6 +321,23 @@ export interface ChannelInfo {
 
 export interface ChannelSourceDiagnostic {
   instanceId: string;
+  presetId?: string;
+  stage?: 'manifest' | 'catalog';
+  manifestMs?: number;
+  cached?: boolean;
+  lastSuccessAt?: string;
+  issue?:
+    | 'url'
+    | 'credentials'
+    | 'network'
+    | 'dns'
+    | 'tls'
+    | 'timeout'
+    | 'rate_limit'
+    | 'format'
+    | 'limit'
+    | 'no_epg'
+    | 'unavailable';
   name: string;
   presetType?: string;
   contributesChannels: boolean;
@@ -338,6 +355,13 @@ export interface ChannelSourceDiagnostic {
 }
 
 export interface ChannelScanInfo {
+  inventoryId?: string;
+  scanId?: string;
+  version?: string;
+  runtime?: string;
+  preparationMs?: number;
+  inventoryMs?: number;
+  processingMs?: number;
   durationMs: number;
   budgetMs: number | null;
   truncated: boolean;
@@ -606,6 +630,9 @@ export async function fetchChannels(
   options?: {
     autoMatch?: boolean;
     refresh?: boolean;
+    refreshPresets?: string[];
+    inventoryId?: string;
+    testOnly?: boolean;
     signal?: AbortSignal;
     alternativesFor?: string;
   }
@@ -616,6 +643,9 @@ export async function fetchChannels(
         userData,
         autoMatch: options?.autoMatch ?? false,
         refresh: options?.refresh ?? false,
+        refreshPresets: options?.refreshPresets,
+        inventoryId: options?.inventoryId,
+        testOnly: options?.testOnly,
         alternativesFor: options?.alternativesFor,
       },
       signal: options?.signal,

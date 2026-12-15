@@ -19,6 +19,31 @@ description: Step-by-step fixes for common AIOLiveTV issues.
   </Accordion>
 </Accordions>
 
+## Source diagnostics
+
+Open **Channels → Sources** to see which source failed, the scan stage,
+duration, last successful scan and counts. A guide with no usable programmes
+can still supply channels. Playlists without a guide do not need EPG.
+
+- **Test** checks one configured addon and its catalogs without replacing the
+  current channel list. Dismiss the test to return to the full report.
+- **Refresh** reloads that addon (including its other catalogs) and matches it
+  against the remaining inventory. **Retry failed** lists affected sources
+  before you confirm. Manual edits stay in your draft until **Save**.
+- **Cached inventory** means the scan reused previously collected metadata.
+  A failed refresh can show previous counts. It does not verify playback.
+  Use **Refresh all** after changing sources, when the five-minute inventory
+  expires, or if the server cannot retain the inventory (over 4 MiB, restarted
+  or evicted). Last-success times are local to this inventory.
+- **Preview diagnostics** shows the exact report before you copy or download
+  it. Source numbers correspond to the displayed order. The report includes
+  the scan reference, versions, timings, counts and error categories, without
+  your configuration, URLs, credentials or provider messages.
+
+For access errors, check the account in **Addons**. For rate limits, wait
+before retrying. For DNS, certificate or network errors, check connectivity
+from the server running AIOLiveTV, not just the device running Stremio.
+
 ## Channels & Streams
 
 <Accordions>

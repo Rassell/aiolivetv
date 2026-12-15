@@ -1,4 +1,5 @@
 import { gunzip } from 'node:zlib';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { promisify } from 'node:util';
 import { SsrfError } from '../../utils/ssrf.js';
 import { z } from 'zod';
@@ -23,6 +24,13 @@ const MAX_AGE_MS = 30 * 60_000;
 
 export class TemporarySourceError extends APIError {}
 
+// Diagnostic scans must see a failed refresh even when concurrent playback
+// clients can still use the previous guide. The shared download stays intact.
+const freshOnly = new AsyncLocalStorage<boolean>();
+export function requireFreshSource<T>(run: () => T): T {
+  return freshOnly.run(true, run);
+}
+
 // Keep parsed sources read-only. Only metadata callers may opt into a bounded
 // fallback; playback and EPG URL discovery always require a fresh source.
 export function parsedSourceCache<T>() {
@@ -32,6 +40,7 @@ export function parsedSourceCache<T>() {
       data: T;
       freshUntil: number;
       retryAt?: number;
+      failure?: TemporarySourceError;
       expiresAt: number;
       sourceBytes: number;
     }
@@ -44,6 +53,7 @@ export function parsedSourceCache<T>() {
       if (refresh) {
         entry.freshUntil = 0;
         entry.retryAt = undefined;
+        entry.failure = undefined;
       } else entries.delete(key);
     }
     if (!refresh) {
@@ -64,6 +74,11 @@ export function parsedSourceCache<T>() {
     const entry = entries.get(key);
     if (entry && entry.freshUntil > Date.now()) return entry.data;
     let request = pending.get(key);
+    if (freshOnly.getStore()) {
+      if (!request && entry?.failure && (entry.retryAt ?? 0) > Date.now())
+        throw entry.failure;
+      allowStale = undefined;
+    }
     // Subsequent pages of the same inventory should not hammer an offline host.
     if (
       !request &&
@@ -91,7 +106,10 @@ export function parsedSourceCache<T>() {
         .catch((error) => {
           if (pending.get(key) === next) {
             if (!(error instanceof TemporarySourceError)) entries.delete(key);
-            else if (entry) entry.retryAt = Date.now() + 15_000;
+            else if (entry) {
+              entry.retryAt = Date.now() + 15_000;
+              entry.failure = error;
+            }
           }
           throw error;
         })
@@ -194,10 +212,22 @@ export async function fetchSourceText(
   }).catch((error: unknown) => {
     if (error instanceof APIError || error instanceof SsrfError) throw error;
     const hostname = new URL(config.sourceUrl).hostname;
+    const cause = error instanceof Error ? (error.cause ?? error) : error;
+    const code = String(
+      (cause as NodeJS.ErrnoException | undefined)?.code ?? ''
+    );
+    const reason = /ENOTFOUND|EAI_AGAIN/.test(code)
+      ? 'DNS resolution failed.'
+      : /CERT|TLS|SSL|SELF_SIGNED/.test(code)
+        ? 'TLS verification failed.'
+        : /TIMEDOUT|TIMEOUT/.test(code) ||
+            (error instanceof Error && error.name === 'TimeoutError')
+          ? 'Request timed out.'
+          : 'Check that the source is available, its hostname resolves, and the instance can reach it.';
     throw new TemporarySourceError(
       ErrorCode.INTERNAL_SERVER_ERROR,
       502,
-      `Could not fetch source from ${hostname}. Check that the source is available, its hostname resolves, and the instance can reach it.`
+      `Could not fetch source from ${hostname}. ${reason}`
     );
   });
   if (!response.ok) {

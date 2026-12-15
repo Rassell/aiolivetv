@@ -151,6 +151,7 @@ export async function fetchManifests(ctx: AIOStreamsContext): Promise<void> {
   ctx.manifests = Object.fromEntries(
     await Promise.all(
       ctx.addons.map(async (addon) => {
+        const started = Date.now();
         try {
           validateAddon(ctx, addon);
           const fetchManifest = () =>
@@ -161,7 +162,9 @@ export async function fetchManifests(ctx: AIOStreamsContext): Promise<void> {
                 : undefined,
               bypassCache: ctx.options?.bypassManifestCache,
             });
-          const manifest = await (limit ? limit(fetchManifest) : fetchManifest());
+          const manifest = await (limit
+            ? limit(fetchManifest)
+            : fetchManifest());
           return [addon.instanceId, manifest];
         } catch (error: any) {
           ctx.options?.scanSignal?.throwIfAborted();
@@ -177,6 +180,12 @@ export async function fetchManifests(ctx: AIOStreamsContext): Promise<void> {
             return [addon.instanceId, null];
           }
           throw error;
+        } finally {
+          if (addon.instanceId)
+            ctx.options?.scanManifestMs?.set(
+              addon.instanceId,
+              Date.now() - started
+            );
         }
       })
     )

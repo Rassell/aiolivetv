@@ -737,7 +737,15 @@ export class Wrapper {
       const res = await makeRequest(url, {
         timeout,
         signal,
-        headers: this.addon.headers,
+        headers:
+          signal &&
+          bypassCache &&
+          resource === 'catalog' &&
+          ['xmltv', 'm3u', 'iptv-org', 'iptv-epg'].includes(
+            this.addon.preset.type
+          )
+            ? { ...this.addon.headers, 'X-AIOLiveTV-Fresh': '1' }
+            : this.addon.headers,
         forwardIp: this.addon.ip,
       });
 

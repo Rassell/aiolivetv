@@ -40,6 +40,7 @@ export interface AIOStreamsCatalogResponse {
 
 export interface AIOStreamsOptions {
   scanSignal?: AbortSignal;
+  scanManifestMs?: Map<string, number>;
   skipFailedAddons?: boolean;
   increasedManifestTimeout?: boolean;
   bypassManifestCache?: boolean;

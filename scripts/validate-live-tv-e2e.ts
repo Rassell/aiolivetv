@@ -1563,6 +1563,78 @@ async function validateDetailsOnlyEnrichment(sourceBase: string, core: CoreModul
   console.log('  [ok] TMDB enrichment: discovery skips lookups, channel details enrich on demand');
 }
 
+async function validateSmartRefresh(
+  sourceBase: string,
+  internalBase: string,
+  core: CoreModule
+) {
+  const userData = liveTvUserData([
+    {
+      ...xmltvPreset,
+      options: { ...xmltvPreset.options, sourceUrl: `${sourceBase}/guide.xml` },
+    },
+    {
+      ...m3uPreset,
+      options: { ...m3uPreset.options, sourceUrl: `${sourceBase}/list.m3u` },
+    },
+  ]);
+  const scan = async (options: Record<string, unknown>) => {
+    const response = await fetch(
+      `${internalBase}/api/v${core.constants.API_VERSION}/catalogs/channels`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ userData, autoMatch: true, refresh: true, ...options }),
+      }
+    );
+    const body = await response.json();
+    assert(
+      response.ok && body.success,
+      `Channels request failed (${response.status}): ${body.error?.message}`
+    );
+    return body.data as import('../packages/frontend/src/lib/api.js').ChannelsResponse;
+  };
+  const initial = await scan({});
+  assert(
+    initial.scan?.inventoryId && initial.channels.length && initial.sources.every((source) => source.ok),
+    'expected a complete inventory'
+  );
+  const refreshPresets = [m3uPreset.instanceId];
+  const test = await scan({ refreshPresets, testOnly: true });
+  assert(
+    test.sources.length === 1 && test.sources[0].streamCount && !test.channels.length,
+    'expected isolated playlist test'
+  );
+  const result = await scan({
+    refreshPresets,
+    inventoryId: initial.scan.inventoryId,
+  });
+  assert(
+    result.sources.some(
+      (source) =>
+        source.presetId === xmltvPreset.instanceId &&
+        source.cached &&
+        source.epgProvider
+    ),
+    'guide should be reused'
+  );
+  assert(
+    result.sources.some(
+      (source) =>
+        source.presetId === m3uPreset.instanceId && source.ok && !source.cached
+    ),
+    'playlist should be refreshed'
+  );
+  assert(
+    JSON.stringify(result.channels.map((channel) => channel.id)) ===
+      JSON.stringify(initial.channels.map((channel) => channel.id)),
+    'selective refresh changed canonical IDs'
+  );
+  console.log(
+    '  [ok] Channels: isolated source test, selective refresh and stable canonical IDs'
+  );
+}
+
 async function validateSports(
   sourceBase: string,
   internalBase: string,
@@ -1931,6 +2003,7 @@ async function main() {
     } finally {
       db.ping = ping;
     }
+    await validateSmartRefresh(sourceBase, internalBase, core);
     await validateSports(sourceBase, internalBase, core);
     console.log('Live TV E2E: todos os checks passaram.');
   } finally {
