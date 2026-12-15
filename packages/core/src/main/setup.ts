@@ -1,4 +1,5 @@
-﻿import {
+﻿import pLimit from 'p-limit';
+import {
   createLogger,
   Env,
   getSimpleTextHash,
@@ -146,20 +147,21 @@ export function validateAddon(ctx: AIOStreamsContext, addon: Addon): void {
 }
 
 export async function fetchManifests(ctx: AIOStreamsContext): Promise<void> {
+  const limit = ctx.options?.channelScan ? pLimit(4) : undefined;
   ctx.manifests = Object.fromEntries(
     await Promise.all(
       ctx.addons.map(async (addon) => {
         try {
           validateAddon(ctx, addon);
-          return [
-            addon.instanceId,
-            await new Wrapper(addon).getManifest({
+          const fetchManifest = () =>
+            new Wrapper(addon).getManifest({
               timeout: ctx.options?.increasedManifestTimeout
                 ? appConfig.resources.timeouts.manifestIncreased
                 : undefined,
               bypassCache: ctx.options?.bypassManifestCache,
-            }),
-          ];
+            });
+          const manifest = await (limit ? limit(fetchManifest) : fetchManifest());
+          return [addon.instanceId, manifest];
         } catch (error: any) {
           if (ctx.options?.skipFailedAddons !== false) {
             ctx.addonInitialisationErrors.push({

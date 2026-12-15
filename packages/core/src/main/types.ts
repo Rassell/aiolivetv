@@ -39,6 +39,7 @@ export interface AIOStreamsCatalogResponse {
 }
 
 export interface AIOStreamsOptions {
+  channelScan?: boolean;
   skipFailedAddons?: boolean;
   increasedManifestTimeout?: boolean;
   bypassManifestCache?: boolean;

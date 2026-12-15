@@ -168,6 +168,7 @@ async function validateDraft(
       // The Channels preview reports unreachable addons per source instead of
       // failing the whole scan because one manifest timed out.
       skipErrorsFromAddonsOrProxies: options?.lenientAddons === true,
+      deferAddonInitialisation: options?.lenientAddons === true,
       decryptValues: true,
       increasedManifestTimeout: true,
       bypassManifestCache: options?.bypassManifestCache ?? true,
@@ -370,6 +371,8 @@ router.post(
         validatedUserData.channelMappings = undefined;
         validatedUserData.channelOrder = undefined;
         const aio = await new AIOStreams(validatedUserData, {
+          channelScan: true,
+          increasedManifestTimeout: true,
           bypassCatalogCache: req.body.refresh === true,
           bypassManifestCache: !alternativesFor,
         }).initialise();
@@ -788,8 +791,21 @@ router.post(
       const cachedInventory = alternativesFor
         ? await channelInventoryCache.get(inventoryKey)
         : undefined;
-      const scanned =
-        cachedInventory ?? (await Promise.all(aio.getAddons().map(scanAddon)));
+      const scanSources = async () => {
+        const addons = aio.getAddons();
+        const results = new Array<Awaited<ReturnType<typeof scanAddon>>>(addons.length);
+        let next = 0;
+        const worker = async () => {
+          while (next < addons.length) {
+            const index = next++;
+            results[index] = await scanAddon(addons[index]);
+          }
+        };
+        // Preserve source order regardless of completion order.
+        await Promise.all(Array.from({ length: Math.min(4, addons.length) }, worker));
+        return results;
+      };
+      const scanned = cachedInventory ?? (await scanSources());
       if (
         !cachedInventory &&
         !scanTruncated &&

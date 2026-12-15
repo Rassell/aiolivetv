@@ -110,6 +110,8 @@ export function getEnvironmentServiceDetails(): typeof constants.SERVICE_DETAILS
 }
 
 export interface ValidateConfigOptions {
+  /** The Channels preview immediately initialises the validated draft itself. */
+  deferAddonInitialisation?: boolean;
   skipErrorsFromAddonsOrProxies?: boolean;
   decryptValues?: boolean;
   increasedManifestTimeout?: boolean;
@@ -392,11 +394,13 @@ export async function validateConfig(
 
   await validateRegexes(config, options?.skipErrorsFromAddonsOrProxies);
 
-  await new AIOStreams(ensureDecrypted(config), {
-    skipFailedAddons: options?.skipErrorsFromAddonsOrProxies ?? false,
-    increasedManifestTimeout: options?.increasedManifestTimeout ?? false,
-    bypassManifestCache: options?.bypassManifestCache ?? false,
-  }).initialise();
+  if (!options?.deferAddonInitialisation) {
+    await new AIOStreams(ensureDecrypted(config), {
+      skipFailedAddons: options?.skipErrorsFromAddonsOrProxies ?? false,
+      increasedManifestTimeout: options?.increasedManifestTimeout ?? false,
+      bypassManifestCache: options?.bypassManifestCache ?? false,
+    }).initialise();
+  }
 
   return normalizeUserData(config);
 }

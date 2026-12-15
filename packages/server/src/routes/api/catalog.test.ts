@@ -27,6 +27,9 @@ const fixture = vi.hoisted(() => {
     initialiseDelayMs: 0,
     initialiseFailure: false,
     slowCatalogMs: 0,
+    additionalSources: 0,
+    active: 0,
+    peak: 0,
     stalledValidation: false,
     sources: [] as Array<{ error?: string; truncated?: boolean }>,
     inventory: new Map<string, { value: unknown; expires: number }>(),
@@ -153,7 +156,9 @@ vi.mock('@aiolivetv/core', async () => {
         return this;
       }
       getAddons() {
-        return addons;
+        return [...addons, ...Array.from({ length: fixture.additionalSources }, (_, i) => ({
+          ...addons[1], instanceId: `extra-${i}`,
+        }))];
       }
       getAddon(id: string) {
         return addons.find((addon) => addon.instanceId === id);
@@ -177,6 +182,12 @@ vi.mock('@aiolivetv/core', async () => {
         };
       }
       async getCatalog(_type: string, id: string, extras?: string) {
+        if (fixture.additionalSources) {
+          fixture.peak = Math.max(fixture.peak, ++fixture.active);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          fixture.active--;
+          return { success: true, data: [], errors: [] };
+        }
         fixture.catalogCalls++;
         if (id.startsWith('guide.')) fixture.onGuideCatalog?.();
         if (
@@ -289,6 +300,7 @@ afterEach(async () => {
   fixture.initialiseDelayMs = 0;
   fixture.initialiseFailure = false;
   fixture.slowCatalogMs = 0;
+  fixture.additionalSources = fixture.peak = fixture.active = 0;
   fixture.stalledValidation = false;
   fixture.inventory.clear();
   fixture.catalogCalls = 0;
@@ -551,6 +563,13 @@ describe('Channels prepared matching', () => {
       canStream: true,
       url: 'https://example.com/live.m3u8',
     });
+  });
+
+  it('bounds simultaneous inventory downloads across many sources', async () => {
+    fixture.additionalSources = 12;
+    await scan(false);
+    expect(fixture.peak).toBe(4);
+    expect(fixture.sources).toHaveLength(14);
   });
 
   it('keeps slow scans alive and returns valid JSON after heartbeats', async () => {
