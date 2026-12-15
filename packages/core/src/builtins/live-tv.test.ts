@@ -710,13 +710,37 @@ https://example.com/d.m3u8`);
       expect(addon.getCatalog()).resolves.toEqual(catalog),
       expect(addon.getStreams(catalog[0].id)).rejects.toThrow(),
     ]);
+    expect(await addon.getCatalog()).toEqual(catalog);
     expect(makeRequest).toHaveBeenCalledTimes(2);
+    await expect(addon.getStreams(catalog[0].id)).rejects.toThrow();
+    expect(makeRequest).toHaveBeenCalledTimes(3);
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1_800_001);
     try {
       await expect(addon.getCatalog()).rejects.toThrow();
     } finally {
       clock.mockRestore();
     }
+  });
+
+  it('keeps a useful guide after a truncated refresh and accepts a valid empty replacement', async () => {
+    const sourceUrl = 'https://example.com/guide.xml';
+    const addon = new XmltvAddon({ sourceUrl, timeout: 1000 });
+    vi.mocked(makeRequest)
+      .mockResolvedValueOnce(
+        sourceResponse(
+          '<tv><channel id="a"><display-name>A</display-name></channel><programme channel="a" start="20990101120000 +0000" stop="20990101130000 +0000"><title>Test</title></programme></tv>'
+        )
+      )
+      .mockResolvedValueOnce(sourceResponse('<tv><channel id="a">'))
+      .mockResolvedValueOnce(sourceResponse('<tv/>'));
+    expect(await addon.getCatalog()).toHaveLength(1);
+    clearXmltvSourceCache(sourceUrl, true);
+    expect(await addon.getCatalog()).toHaveLength(1);
+    clearXmltvSourceCache(sourceUrl, true);
+    expect(await addon.getCatalog()).toHaveLength(0);
+    expect(
+      (await addon.getManifest()).behaviorHints?.epgProvider
+    ).toBeUndefined();
   });
 
   it('drops previous metadata on authorization denial', async () => {
@@ -744,15 +768,15 @@ https://example.com/d.m3u8`);
     await expect(addon.getCatalog()).rejects.toThrow(
       'Could not fetch source from example.com'
     );
-    vi.mocked(makeRequest).mockResolvedValue(
+    vi.mocked(makeRequest).mockImplementation(async () =>
       sourceResponse(
         '#EXTM3U\n#EXTINF:-1 tvg-id="bbc",BBC One\nhttps://example.com/bbc.m3u8'
       )
     );
-    await addon.getCatalog();
+    expect(await addon.getCatalog()).toHaveLength(1);
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300_001);
     try {
-      await addon.getCatalog();
+      expect(await addon.getCatalog()).toHaveLength(1);
       expect(makeRequest).toHaveBeenCalledTimes(3);
     } finally {
       clock.mockRestore();

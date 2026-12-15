@@ -86,8 +86,15 @@ export async function loadM3u(
   return parsedSources.load(
     config,
     'm3u',
-    async (text) =>
-      prepareM3u(await parseM3uAsync(text), parseM3uEpgUrls(text)),
+    async (text) => {
+      const entries = await parseM3uAsync(text);
+      if (
+        !entries.length &&
+        (!/^[^\S\r\n]*#EXTM3U(?:\s|$)/im.test(text) || /#EXTINF:/i.test(text))
+      )
+        throw new Error('Invalid or incomplete M3U playlist');
+      return prepareM3u(entries, parseM3uEpgUrls(text));
+    },
     metadataOnly ? (data) => data.catalog.length > 0 : undefined
   );
 }

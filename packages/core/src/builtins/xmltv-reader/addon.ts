@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import type { Manifest, Meta, MetaPreview } from '../../db/index.js';
-import { TV_TYPE, ChannelNotFoundError } from '../../utils/constants.js';
+import {
+  TV_TYPE,
+  ChannelNotFoundError,
+  ErrorCode,
+} from '../../utils/constants.js';
 import {
   bareChannelPreview,
   buildEpgCatalogResponse,
@@ -21,6 +25,7 @@ import {
   LiveTvSourceConfig,
   LiveTvSourceConfigSchema,
   parsedSourceCache,
+  TemporarySourceError,
 } from '../live-tv/shared.js';
 import {
   parseXmltvData,
@@ -54,7 +59,20 @@ export async function loadXmltv(
     config,
     options?.cacheNamespace ?? 'xmltv',
     async (text) => {
-      const parsed = hydrateXmltvData(await parseXmltvData(text));
+      const parsed = hydrateXmltvData(
+        await parseXmltvData(text).catch((error) => {
+          if (
+            error instanceof Error &&
+            /unexpected end|unclosed root/i.test(error.message)
+          )
+            throw new TemporarySourceError(
+              ErrorCode.INTERNAL_SERVER_ERROR,
+              502,
+              'Incomplete XMLTV guide'
+            );
+          throw error;
+        })
+      );
       return options ? options.transform(parsed) : parsed;
     },
     (data) =>

@@ -21,7 +21,7 @@ const decompress = promisify(gunzip);
 const FRESH_MS = 300_000;
 const MAX_AGE_MS = 30 * 60_000;
 
-class TemporarySourceError extends APIError {}
+export class TemporarySourceError extends APIError {}
 
 // Keep parsed sources read-only. Only metadata callers may opt into a bounded
 // fallback; playback and EPG URL discovery always require a fresh source.
@@ -31,6 +31,7 @@ export function parsedSourceCache<T>() {
     {
       data: T;
       freshUntil: number;
+      retryAt?: number;
       expiresAt: number;
       sourceBytes: number;
     }
@@ -40,8 +41,10 @@ export function parsedSourceCache<T>() {
   function clear(url?: string, refresh = false) {
     for (const [key, entry] of entries) {
       if (url && !key.endsWith(`\0${url}`)) continue;
-      if (refresh) entry.freshUntil = 0;
-      else entries.delete(key);
+      if (refresh) {
+        entry.freshUntil = 0;
+        entry.retryAt = undefined;
+      } else entries.delete(key);
     }
     if (!refresh) {
       for (const key of pending.keys()) {
@@ -61,6 +64,14 @@ export function parsedSourceCache<T>() {
     const entry = entries.get(key);
     if (entry && entry.freshUntil > Date.now()) return entry.data;
     let request = pending.get(key);
+    // Subsequent pages of the same inventory should not hammer an offline host.
+    if (
+      !request &&
+      entry?.retryAt &&
+      entry.retryAt > Date.now() &&
+      allowStale?.(entry.data)
+    )
+      return entry.data;
     if (!request) {
       const next = fetchSourceText(config)
         .then(async (text) => {
@@ -78,11 +89,10 @@ export function parsedSourceCache<T>() {
           return data;
         })
         .catch((error) => {
-          if (
-            pending.get(key) === next &&
-            !(error instanceof TemporarySourceError)
-          )
-            entries.delete(key);
+          if (pending.get(key) === next) {
+            if (!(error instanceof TemporarySourceError)) entries.delete(key);
+            else if (entry) entry.retryAt = Date.now() + 15_000;
+          }
           throw error;
         })
         .finally(() => {
@@ -247,6 +257,12 @@ export async function fetchSourceText(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE')
         throw sizeError();
+      if ((error as NodeJS.ErrnoException).code === 'Z_BUF_ERROR')
+        throw new TemporarySourceError(
+          ErrorCode.INTERNAL_SERVER_ERROR,
+          502,
+          'Incomplete compressed source'
+        );
       throw error;
     }
     return new TextDecoder().decode(decoded);

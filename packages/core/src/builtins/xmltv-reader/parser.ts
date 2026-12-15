@@ -164,6 +164,7 @@ export async function parseXmltvData(xml: string): Promise<XmltvData> {
     async: true,
     chunkSize: 64 * 1024,
   });
+  if (document?.tv === undefined) throw new Error('Invalid XMLTV document');
   const channels = Array.isArray(document?.tv?.channel)
     ? document.tv.channel
     : [];
