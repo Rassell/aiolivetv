@@ -679,6 +679,21 @@ https://example.com/d.m3u8`);
     expect(makeRequest).toHaveBeenCalledTimes(1);
   });
 
+  it('retains pending playlist metadata across a parser yield and a final line without newline', async () => {
+    const { parseM3uAsync } = await import('./m3u-reader/parser.js');
+    const playlist =
+      '#EXTM3U\r\n' +
+      '# comment\r\n'.repeat(2045) +
+      '#EXTINF:-1 tvg-id="bbc",BBC\r\n#EXTVLCOPT:http-user-agent=Player\r\nhttps://example.com/live';
+    expect(await parseM3uAsync(playlist)).toMatchObject([
+      {
+        channelId: 'bbc',
+        headers: { 'User-Agent': 'Player' },
+        url: 'https://example.com/live',
+      },
+    ]);
+  });
+
   it('shares refreshes but never serves stale playback or extends the maximum age', async () => {
     const sourceUrl = 'https://example.com/refresh.m3u';
     const addon = new M3uAddon({ sourceUrl, timeout: 1000 });

@@ -16,7 +16,8 @@ import {
   channelGenreCatalogExtra,
   channelGenres,
 } from '../live-tv/epg.js';
-import { parseM3u, parseM3uEpgUrls, type M3uEntry } from './parser.js';
+import { parseM3uAsync, parseM3uEpgUrls, type M3uEntry } from './parser.js';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { normalizeChannelGroup } from '../../utils/channelName.js';
 import { compareChannelOrder } from '../../main/channelMappings.js';
 
@@ -31,7 +32,10 @@ type M3uData = {
 const parsedSources = parsedSourceCache<M3uData>();
 export const clearM3uSourceCache = parsedSources.clear;
 
-function prepareM3u(entries: M3uEntry[], epgUrls: string[]): M3uData {
+async function prepareM3u(
+  entries: M3uEntry[],
+  epgUrls: string[]
+): Promise<M3uData> {
   const entriesByChannelId = new Map<string, M3uEntry[]>();
   for (const entry of entries) {
     const key = entry.channelId.trim().toLowerCase();
@@ -39,12 +43,13 @@ function prepareM3u(entries: M3uEntry[], epgUrls: string[]): M3uData {
     group.push(entry);
     entriesByChannelId.set(key, group);
   }
-  const catalog = [
-    ...new Map(
-      entries.map((entry) => [entry.channelId.toLowerCase(), entry])
-    ).values(),
-  ]
-    .map((entry) =>
+  const catalog: MetaPreview[] = [];
+  const channels = new Map<string, M3uEntry>();
+  for (const entry of entries)
+    channels.set(entry.channelId.toLowerCase(), entry);
+  for (const entry of channels.values()) {
+    if (catalog.length && catalog.length % 2048 === 0) await yieldToRequests();
+    catalog.push(
       bareChannelPreview({
         id: encodeChannelId(entry.channelId),
         name: entry.name,
@@ -55,8 +60,9 @@ function prepareM3u(entries: M3uEntry[], epgUrls: string[]): M3uData {
         genres: channelGenres(entry.group),
         channelNumber: entry.channelNumber,
       })
-    )
-    .sort(compareChannelOrder);
+    );
+  }
+  catalog.sort(compareChannelOrder);
   const catalogByGenre = new Map<string | undefined, MetaPreview[]>();
   for (const item of catalog) {
     const genre = item.genres?.[0];
@@ -80,7 +86,8 @@ export async function loadM3u(
   return parsedSources.load(
     config,
     'm3u',
-    (text) => prepareM3u(parseM3u(text), parseM3uEpgUrls(text)),
+    async (text) =>
+      prepareM3u(await parseM3uAsync(text), parseM3uEpgUrls(text)),
     metadataOnly ? (data) => data.catalog.length > 0 : undefined
   );
 }
