@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { performance } from 'node:perf_hooks';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { cpus } from 'node:os';
 import {
   CHANNEL_LINK_STREAM_CONFIDENCE,
   findPossibleDuplicateChannels,
+  getChannelMatchConfidence as currentScorer,
   prepareChannelMatchCandidate as prepare,
   getPreparedChannelMatchConfidence as preparedScore,
   isHighConfidenceChannelMatch,
@@ -103,7 +105,7 @@ function matchNormalizedNames(
   return best;
 }
 
-function getChannelMatchConfidence(
+function historicalScorer(
   left: ChannelMatchCandidate,
   right: ChannelMatchCandidate
 ) {
@@ -124,6 +126,11 @@ function getChannelMatchConfidence(
   if (equalOptional(left.logo, right.logo)) score += 0.02;
   return Math.min(score, 0.99);
 }
+
+// Matching rules have evolved since the original differential benchmark.
+const getChannelMatchConfidence = process.env.BENCH_HISTORICAL
+  ? historicalScorer
+  : currentScorer;
 
 type RouteCandidate = ChannelMatchCandidate & {
   addonId: string;
@@ -542,6 +549,36 @@ async function measureAsync<T>(run: () => Promise<T>) {
 const median = (values: number[]) =>
   [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
+// Opt in after building core. No database or production credentials needed.
+if (process.env.BENCH_KDF) {
+  process.env.BASE_URL = 'http://127.0.0.1:3000';
+  process.env.SECRET_KEY = '0'.repeat(64);
+  const { deriveKey } = await import('../packages/core/dist/index.js');
+  const concurrency = Number(process.env.BENCH_KDF);
+  assert(Number.isSafeInteger(concurrency) && concurrency > 0 && concurrency <= 100);
+  const salt = 'ab'.repeat(16);
+  const reference = await deriveKey('benchmark', salt);
+  const lag = monitorEventLoopDelay({ resolution: 10 });
+  lag.enable();
+  await delay(30);
+  const start = performance.now();
+  const durations = await Promise.all(Array.from({ length: concurrency }, async () => {
+    const { key } = await deriveKey('benchmark', salt);
+    assert(key.equals(reference.key));
+    return performance.now() - start;
+  }));
+  await delay(30);
+  lag.disable();
+  durations.sort((a, b) => a - b);
+  console.log(JSON.stringify({
+    node: process.version, cpu: cpus()[0].model, concurrency,
+    kdfP95Ms: durations[Math.ceil(concurrency * 0.95) - 1],
+    maxLoopDelayMs: lag.max / 1e6,
+    maxRssKiB: process.resourceUsage().maxRSS,
+  }));
+  process.exit(0);
+}
+
 const repeats = Number(process.env.BENCH_REPEATS ?? 3);
 assert(Number.isInteger(repeats) && repeats > 0);
 const programmesPerChannel = Number(process.env.BENCH_PROGRAMMES ?? 2);
@@ -568,6 +605,7 @@ console.log(
     cpu: cpus()[0].model,
     repeats,
     programmesPerChannel,
+    reference: process.env.BENCH_HISTORICAL ? 'historical' : 'current-unprepared',
     data: 'generated XMLTV+M3U in IPTV-like shape; stream-only matching; no live user config, network, auth or browser',
     scope: 'route-shaped phases: parse, auto-match, alternatives, JSON',
   })
@@ -741,6 +779,9 @@ for (const [channelCount, streamCount] of sizes) {
     console.log(
       JSON.stringify({
         progress: `${channelCount}x${streamCount}`,
+        rssBytes: process.memoryUsage().rss,
+        maxRssKiB: process.resourceUsage().maxRSS,
+        heapBytes: process.memoryUsage().heapUsed,
         iteration: iteration + 1,
         parseXmltvMs: xmltv.ms,
         parseM3uMs: m3u.ms,
