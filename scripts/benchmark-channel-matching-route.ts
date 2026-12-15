@@ -1,25 +1,34 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cpus } from 'node:os';
-import {
+import type { ChannelMatchCandidate } from '../packages/core/dist/main/channelMappings.js';
+
+if (process.env.BENCH_SOURCES || process.env.BENCH_KDF) {
+  process.env.BASE_URL = 'http://127.0.0.1:3000';
+  process.env.SECRET_KEY = '0'.repeat(64);
+  process.env.HTTP_ALLOW_PRIVATE_URLS = 'true';
+}
+const {
   CHANNEL_LINK_STREAM_CONFIDENCE,
   findPossibleDuplicateChannels,
-  getChannelMatchConfidence as currentScorer,
-  prepareChannelMatchCandidate as prepare,
-  getPreparedChannelMatchConfidence as preparedScore,
+  getChannelMatchConfidence: currentScorer,
+  prepareChannelMatchCandidate: prepare,
+  getPreparedChannelMatchConfidence: preparedScore,
   isHighConfidenceChannelMatch,
-  type ChannelMatchCandidate,
-} from '../packages/core/src/main/channelMappings.js';
-import {
+} = await import('../packages/core/dist/main/channelMappings.js');
+const {
   compactChannelName,
   containsNormalizedChannelName,
   getChannelNameSimilarity,
   normalizeChannelName,
-} from '../packages/core/src/utils/channelName.js';
-import { decodeHtmlEntities } from '../packages/core/src/utils/text.js';
-import { parseXmltvData } from '../packages/core/src/builtins/xmltv-reader/parser.js';
-import { parseM3u } from '../packages/core/src/builtins/m3u-reader/parser.js';
+} = await import('../packages/core/dist/utils/channelName.js');
+const { decodeHtmlEntities } = await import('../packages/core/dist/utils/text.js');
+const { parseXmltvData } = await import('../packages/core/dist/builtins/xmltv-reader/parser.js');
+const { parseM3u } = await import('../packages/core/dist/builtins/m3u-reader/parser.js');
 
 // Frozen pre-optimization scorer for differential checks and baseline timings.
 const normaliseId = (value?: string) =>
@@ -551,8 +560,6 @@ const median = (values: number[]) =>
 
 // Opt in after building core. No database or production credentials needed.
 if (process.env.BENCH_KDF) {
-  process.env.BASE_URL = 'http://127.0.0.1:3000';
-  process.env.SECRET_KEY = '0'.repeat(64);
   const { deriveKey } = await import('../packages/core/dist/index.js');
   const concurrency = Number(process.env.BENCH_KDF);
   assert(Number.isSafeInteger(concurrency) && concurrency > 0 && concurrency <= 100);
@@ -576,6 +583,80 @@ if (process.env.BENCH_KDF) {
     maxLoopDelayMs: lag.max / 1e6,
     maxRssKiB: process.resourceUsage().maxRSS,
   }));
+  process.exit(0);
+}
+
+// Exercise real reader caches without running the quadratic reference scorer.
+if (process.env.BENCH_SOURCES) {
+  const core = await import('../packages/core/dist/index.js');
+  const bodies = new Map<string, Buffer>();
+  let requests = 0;
+  const server = createServer((req, res) => {
+    requests++;
+    const body = bodies.get(req.url!);
+    if (body) res.end(body);
+    else res.writeHead(503).end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const dir = mkdtempSync('node_modules/bench-');
+  const config = (path: string) => ({
+    sourceUrl: `http://127.0.0.1:${address.port}/${path}`,
+    timeout: 60_000,
+  });
+  try {
+    await core.initDb(`sqlite://./${dir}/bench.sqlite`);
+    await core.initialiseConfig();
+    for (const size of [100, 1000, 5000, 10000, 30000, 50000]) {
+      const { channels } = plannedCatalog(size, 0);
+      bodies.set('/playlist', Buffer.from(buildM3u(channels)));
+      bodies.set('/guide', gzipSync(buildXmltv(channels, 1)));
+      for (const epg of [false, true]) {
+        core.clearM3uSourceCache();
+        core.clearXmltvSourceCache();
+        const readers = [new core.M3uAddon(config('playlist'))];
+        const sources = epg ? [...readers, new core.XmltvAddon(config('guide'))] : readers;
+        for (const cold of [true, false]) {
+          const lag = monitorEventLoopDelay({ resolution: 10 });
+          lag.enable();
+          await delay(25);
+          const cpu = process.cpuUsage();
+          const start = performance.now();
+          requests = 0;
+          await Promise.all(sources.map(async (source) => {
+            const [page, duplicate] = await Promise.all([source.getCatalog(), source.getCatalog()]);
+            assert.deepEqual(page, duplicate);
+            let count = page.length;
+            while (count < size) {
+              const next = await source.getCatalog(count);
+              assert(next.length > 0);
+              count += next.length;
+            }
+            assert.equal(count, size);
+          }));
+          const elapsedMs = performance.now() - start;
+          const usage = process.cpuUsage(cpu);
+          assert.equal(requests, cold ? sources.length : 0);
+          await delay(25);
+          lag.disable();
+          console.log(JSON.stringify({
+            size, epg, cold, requests, elapsedMs,
+            cpuMs: (usage.user + usage.system) / 1000,
+            maxLoopDelayMs: lag.max / 1e6,
+            rssMiB: process.memoryUsage().rss / 2 ** 20,
+            heapMiB: process.memoryUsage().heapUsed / 2 ** 20,
+          }));
+        }
+      }
+    }
+    await assert.rejects(new core.M3uAddon(config('offline')).getCatalog(), /503/);
+  } finally {
+    server.close();
+    server.closeAllConnections();
+    await core.closeDb();
+    rmSync(dir, { recursive: true, force: true });
+  }
   process.exit(0);
 }
 

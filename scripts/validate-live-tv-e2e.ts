@@ -1870,6 +1870,16 @@ async function main() {
     builtinServer.on('request', createBuiltinHandler(core));
     await core.initDb(process.env.DATABASE_URI!);
     await core.initialiseConfig();
+    if (process.env.BENCH_DB) {
+      const db = core.getDb();
+      const start = performance.now();
+      await Promise.all(Array.from({ length: 50 }, async (_, i) => {
+        const result = await db.one<{ value: number }>(core.sql`SELECT CAST(${i} AS INTEGER) AS value`);
+        assert(result.value === i, 'concurrent database results must remain isolated');
+      }));
+      await db.ping();
+      console.log('50 concurrent DB reads (ms)', performance.now() - start);
+    }
     const legacySalt = '$2b$10$abcdefghijklmnopqrstuu';
     const legacyKey = pbkdf2Sync('fixture', Buffer.from(legacySalt, 'hex'), 100000, 32, 'sha512');
     const restoredKey = await core.deriveKey('fixture', legacySalt);
