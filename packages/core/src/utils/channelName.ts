@@ -1,5 +1,10 @@
 import { decodeHtmlEntities } from './text.js';
 
+// Reuse locale data across the O(n log n) comparisons in a catalog sort.
+export const compareChannelNames = new Intl.Collator(undefined, {
+  sensitivity: 'base',
+}).compare;
+
 /** Accept numeric channel metadata, including M3U tvg-chno strings. */
 export function readChannelNumber(value: unknown): number | undefined {
   const number =

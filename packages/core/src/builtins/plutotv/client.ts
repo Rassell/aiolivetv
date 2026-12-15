@@ -1,4 +1,5 @@
 import { gunzipSync } from 'node:zlib';
+import { compareChannelNames } from '../../utils/channelName.js';
 import {
   createLogger,
   makeRequest,
@@ -239,7 +240,7 @@ function buildM3uCache(
   }
 
   channels.sort((a, b) =>
-    a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    compareChannelNames(a.name, b.name)
   );
 
   return {

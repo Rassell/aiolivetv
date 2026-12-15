@@ -10,7 +10,7 @@ import {
   ErrorCode,
 } from '../../utils/constants.js';
 import { Cache, getSimpleTextHash } from '../../utils/index.js';
-import { normalizeChannelGroup } from '../../utils/channelName.js';
+import { compareChannelNames, normalizeChannelGroup } from '../../utils/channelName.js';
 import { resolveNotWebReady } from '../../streams/web-readiness.js';
 import {
   applyEpgTimeShift,
@@ -217,7 +217,7 @@ function sortedChannels(
   channels: StandardXtreamChannel[]
 ): StandardXtreamChannel[] {
   return [...channels].sort((a, b) =>
-    a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    compareChannelNames(a.name, b.name)
   );
 }
 

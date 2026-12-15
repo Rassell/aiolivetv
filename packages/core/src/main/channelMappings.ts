@@ -4,6 +4,7 @@ import { CHANNEL_TYPE, LIVE_STREAM_TYPE, TV_TYPE } from '../utils/constants.js';
 import type { ChannelStreamSource } from '../db/channelMapping.js';
 import {
   compactChannelName,
+  compareChannelNames,
   containsAsWordSequence,
   getChannelNameSimilarity,
   normalizeChannelGroup,
@@ -180,13 +181,7 @@ export function compareChannelOrder(
   const a = readChannelNumber(left.channelNumber) ?? Infinity;
   const b = readChannelNumber(right.channelNumber) ?? Infinity;
   if (a !== b) return a - b;
-  return (left.name ?? left.id).localeCompare(
-    right.name ?? right.id,
-    undefined,
-    {
-      sensitivity: 'base',
-    }
-  );
+  return compareChannelNames(left.name ?? left.id, right.name ?? right.id);
 }
 
 export function sortLiveCatalogItems<T extends LiveChannelOrderFields>(
