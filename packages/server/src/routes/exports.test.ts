@@ -53,6 +53,7 @@ vi.mock('@aiolivetv/core', () => {
     isRedirectStatus: (status: number) =>
       [301, 302, 303, 307, 308].includes(status),
     MAX_SSRF_REDIRECTS: 5,
+    publicHttpAgent: {},
     resolveExportToken: vi.fn(async () => ({
       uuid: 'user',
       password: 'password',

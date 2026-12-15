@@ -24,6 +24,7 @@ import {
   isEphemeralRuntime,
   isRedirectStatus,
   MAX_SSRF_REDIRECTS,
+  publicHttpAgent,
   resolveExportStream,
   resolveExportToken,
   rewriteHlsPlaylist,
@@ -140,6 +141,7 @@ async function proxyStream(
       if (!appConfig.bootstrap.allowPrivateUrls)
         await assertSafeOutboundUrl(url);
       const upstream = await undiciRequest(url, {
+        dispatcher: appConfig.bootstrap.allowPrivateUrls ? undefined : publicHttpAgent,
         method: 'GET',
         headers: {
           'User-Agent': appConfig.http.defaultUserAgent,
