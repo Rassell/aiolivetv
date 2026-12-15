@@ -1431,6 +1431,28 @@ async function validateGuideChoicesAndPersistence(
   };
   try {
     await assertStoredClean(saved.uuid);
+    if (process.env.BENCH_SEGMENTS) {
+      const { token } = await core.ensureExportToken(saved.uuid, password);
+      const measure = async (label: string, check: (uuid: string, password: string) => Promise<unknown>) => {
+        const start = performance.now();
+        for (let i = 0; i < 8; i++) {
+          const credentials = await core.resolveExportToken(token);
+          await check(credentials.uuid, credentials.password);
+        }
+        console.log(label, '8 segment checks (ms)', performance.now() - start);
+      };
+      await measure('full', (id, pass) => core.UserRepository.getUser(id, pass));
+      await measure('segment', (id, pass) => core.UserRepository.verifySegmentUser(id, pass));
+      await core.UserRepository.verifySegmentUser(saved.uuid, 'wrong').then(
+        () => { throw new Error('segment accepted wrong password'); },
+        () => undefined
+      );
+      await core.deleteExportTokensForUser(saved.uuid);
+      await core.resolveExportToken(token).then(
+        () => { throw new Error('revoked token accepted'); },
+        (error) => assert(error.code === 'unauthorized', 'revocation must take effect immediately')
+      );
+    }
     const db = core.getDb();
     const activity = async () => (await db.one<{ accessed_at: string | Date }>(
       core.sql`SELECT accessed_at FROM users WHERE uuid = ${saved.uuid}`

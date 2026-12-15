@@ -251,7 +251,8 @@ router.get('/:token/segment/:payload', async (req, res, next) => {
   try {
     assertExportEnabled();
     const token = String(req.params.token);
-    await loadUserFromExportToken(token);
+    const { uuid, password } = await resolveExportToken(token);
+    await UserRepository.verifySegmentUser(uuid, password);
     const decrypted = decryptString(String(req.params.payload));
     let parsed: z.infer<typeof SegmentSchema>;
     try {

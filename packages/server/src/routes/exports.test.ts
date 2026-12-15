@@ -40,7 +40,10 @@ vi.mock('@aiolivetv/core', () => {
       bootstrap: { baseUrl: 'https://app.test', allowPrivateUrls: false },
       http: { defaultUserAgent: 'Test' },
     },
-    UserRepository: { getUser: vi.fn(async () => ({ uuid: 'user' })) },
+    UserRepository: {
+      getUser: vi.fn(async () => ({ uuid: 'user' })),
+      verifySegmentUser: vi.fn(),
+    },
     assertExportEnabled: vi.fn(),
     assertExportProxyAllowed: vi.fn(),
     assertSafeOutboundUrl: vi.fn(async () => undefined),
