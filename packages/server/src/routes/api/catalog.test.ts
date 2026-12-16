@@ -456,7 +456,11 @@ async function scan(
         group?: string;
         sourceGroup?: string;
         enabled: boolean;
-        mappings: Array<{ channelId: string; confidence: number }>;
+        mappings: Array<{
+          channelId: string;
+          confidence: number;
+          matchReasons?: string[];
+        }>;
         availableStreamSources: Array<{
           channelId: string;
           confidence: number;
