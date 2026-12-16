@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.10.0](https://github.com/mrcanelas/aiolivetv/compare/v1.9.2...v1.10.0) (2026-12-16)
+
+
+### Features
+
+* **channels:** smart refresh and source diagnostics ([#54](https://github.com/mrcanelas/aiolivetv/issues/54)) ([939566a](https://github.com/mrcanelas/aiolivetv/commit/939566ad107d28053ad01482eaf3129f61721f49))
+* **live-tv:** guided setup, guide policies, explainable matching and stream health ([#56](https://github.com/mrcanelas/aiolivetv/issues/56)) ([2b16bc4](https://github.com/mrcanelas/aiolivetv/commit/2b16bc40be00098821483b931f40b260c0213f54))
+
+
+### Bug Fixes
+
+* **tests:** include match reasons in catalog response type ([#57](https://github.com/mrcanelas/aiolivetv/issues/57)) ([529c934](https://github.com/mrcanelas/aiolivetv/commit/529c9345cb26f89ab47e71d3e26923e263662ba8))
+
+<!-- release-contributors -->
+### Contributors
+
+Thanks to @mrcanelas for the contributions included in this release.
+
 ## [1.9.2](https://github.com/mrcanelas/aiolivetv/compare/v1.9.1...v1.9.2) (2026-12-15)
 
 
