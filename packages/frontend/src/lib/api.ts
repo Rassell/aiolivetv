@@ -281,6 +281,8 @@ export interface ChannelInfo {
   canonicalAddonId: string;
   sourceName?: string;
   epgSource?: { addonId: string; channelId: string };
+  epgMode?: 'strict' | 'fallback' | 'merge';
+  epgFallbackSources?: Array<{ addonId: string; channelId: string }>;
   availableEpgSources?: Array<{
     addonId: string;
     addonName: string;
@@ -304,6 +306,7 @@ export interface ChannelInfo {
     name: string;
     poster?: string | null;
     confidence: number;
+    matchReasons?: string[];
     enabled: boolean;
     epgProvider: boolean;
     canStream: boolean;

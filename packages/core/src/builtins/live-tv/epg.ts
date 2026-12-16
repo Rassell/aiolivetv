@@ -8,6 +8,41 @@ import { programRuntime } from './shared.js';
 export const LIVE_TV_CATALOG_PAGE_SIZE = 25;
 export const EPG_FETCH_CONCURRENCY = 4;
 
+/** Priority is explicit: lower-priority programmes may only fill whole gaps. */
+export function combineChannelSchedules<T extends Record<string, unknown>>(
+  schedules: Array<T[] | null | undefined>,
+  mode: 'strict' | 'fallback' | 'merge' = 'strict'
+): T[] {
+  const time = (value: unknown) =>
+    typeof value === 'string' ? Date.parse(value) : NaN;
+  if (mode === 'strict') return schedules[0] ?? [];
+  const valid = schedules.map((videos) =>
+    (videos ?? [])
+      .filter((video) => {
+        const start = time(video.startTime);
+        const end = time(video.endTime);
+        return Number.isFinite(start) && Number.isFinite(end) && end > start;
+      })
+      .sort((a, b) => time(a.startTime) - time(b.startTime))
+  );
+  if (mode === 'fallback') return valid.find((videos) => videos.length) ?? [];
+  const result: T[] = [];
+  for (const videos of valid) {
+    for (const video of videos) {
+      const start = time(video.startTime);
+      const end = time(video.endTime);
+      if (
+        !result.some(
+          (existing) =>
+            start < time(existing.endTime) && end > time(existing.startTime)
+        )
+      )
+        result.push(video);
+    }
+  }
+  return result.sort((a, b) => time(a.startTime) - time(b.startTime));
+}
+
 export async function mapWithEpgConcurrency<T, R>(
   items: readonly T[],
   mapper: (item: T) => Promise<R>,

@@ -64,6 +64,17 @@ class StreamSorter {
       const { key, direction } = sortCriterion;
       const multiplier = direction === 'asc' ? 1 : -1;
       switch (key) {
+        case 'health':
+          return (
+            multiplier *
+            ((stream.live?.healthExpiresAt ?? 0) > Date.now()
+              ? stream.live?.healthStatus === 'manifest-ok'
+                ? 2
+                : stream.live?.healthStatus === 'unavailable'
+                  ? 0
+                  : 1
+              : 1)
+          );
         case 'bitrate':
           return multiplier * (stream.bitrate ?? 0);
         case 'encode': {

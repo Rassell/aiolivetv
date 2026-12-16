@@ -28,6 +28,16 @@ export const ChannelMapping = z.object({
   enabled: z.boolean().optional(),
   name: z.string().min(1).optional(),
   poster: z.string().optional(),
+  epgMode: z.enum(['strict', 'fallback', 'merge']).optional(),
+  epgFallbackSources: z
+    .array(
+      z.object({
+        addonId: z.string().min(1),
+        channelId: z.string().min(1),
+      })
+    )
+    .max(3)
+    .optional(),
   group: z.string().min(1).optional(),
   hidden: z.boolean().optional(),
   streams: z.array(ChannelStreamSource).optional(),

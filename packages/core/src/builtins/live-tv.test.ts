@@ -30,8 +30,12 @@ const {
   ...m3u,
   ...xmltv,
 }));
-const { applyEpgTimeShift, parseCatalogExtras, toContentRatings } =
-  await import('./live-tv/epg.js');
+const {
+  applyEpgTimeShift,
+  combineChannelSchedules,
+  parseCatalogExtras,
+  toContentRatings,
+} = await import('./live-tv/epg.js');
 const { normalizeChannelGroup } = await import('../utils/channelName.js');
 const {
   getChannelMapping,
@@ -369,6 +373,50 @@ describe('live TV sources', () => {
       startTime: '2026-06-28T12:30:00.000Z',
       endTime: '2026-06-28T13:30:00.000Z',
     });
+  });
+
+  it('combines explicit guide fallbacks without clipping preferred programmes', () => {
+    const programme = (id: string, start: string, end: string) => ({
+      id,
+      title: id,
+      startTime: start,
+      endTime: end,
+    });
+    const preferred = [
+      programme('p1', '2026-10-21T10:00:00Z', '2026-10-21T11:00:00Z'),
+      programme('p2', '2026-10-21T12:00:00Z', '2026-10-21T13:00:00Z'),
+    ];
+    const backup = [
+      programme('b1', '2026-10-21T10:30:00Z', '2026-10-21T11:30:00Z'),
+      programme('b2', '2026-10-21T11:00:00Z', '2026-10-21T12:00:00Z'),
+      programme('b3', '2026-10-21T13:00:00Z', '2026-10-21T14:00:00Z'),
+    ];
+    expect(combineChannelSchedules([[], backup], 'strict')).toEqual([]);
+    expect(combineChannelSchedules([[], backup], 'fallback')).toEqual(backup);
+    expect(combineChannelSchedules([preferred, backup], 'strict')).toEqual(
+      preferred
+    );
+    expect(combineChannelSchedules([preferred, backup], 'fallback')).toEqual(
+      preferred
+    );
+    expect(combineChannelSchedules([preferred, backup], 'merge')).toEqual([
+      preferred[0],
+      backup[1],
+      preferred[1],
+      backup[2],
+    ]);
+    expect(
+      combineChannelSchedules(
+        [
+          [programme('late', '2026-10-21T12:00:00Z', '2026-10-21T13:00:00Z')],
+          [
+            programme('invalid', 'not-a-date', '2026-10-21T10:00:00Z'),
+            programme('early', '2026-10-21T08:00:00Z', '2026-10-21T09:00:00Z'),
+          ],
+        ],
+        'merge'
+      ).map((video) => video.id)
+    ).toEqual(['early', 'late']);
   });
 
   it('fills missing content rating icons from age-rating-kit', () => {

@@ -1,5 +1,6 @@
 import type { ParsedFile, ParsedStream, UserData } from '../db/schemas.js';
-import { Cache, createLogger } from '../utils/index.js';
+import { Cache, createLogger, makeRequest } from '../utils/index.js';
+import { createHash } from 'node:crypto';
 import { canRunFfprobe } from '../utils/runtime.js';
 import { parseDeclaredStreamInfo } from './declared.js';
 import { runFfprobe } from './ffprobe-runner.js';
@@ -19,6 +20,118 @@ const PROBE_CACHE_TTL_SECONDS = 60 * 60 * 6;
 const probeCache = Cache.getInstance<string, Partial<ParsedFile>>(
   PROBE_CACHE_PREFIX
 );
+
+type Health = {
+  healthStatus: 'manifest-ok' | 'unavailable' | 'unknown';
+  healthCheckedAt: number;
+  healthExpiresAt: number;
+  healthFailures: number;
+  responseTimeMs: number;
+};
+const healthCache = Cache.getInstance<string, Health>(
+  'stream-health',
+  512,
+  'memory'
+);
+const healthRequests = new Map<string, Promise<Health>>();
+let activeHealthRequests = 0;
+
+/** Bounded, on-demand HLS checks. Never fetch media segments or probe all channels. */
+export async function enrichStreamsWithHealth(
+  streams: ParsedStream[],
+  userData: UserData
+): Promise<ParsedStream[]> {
+  if (
+    !userData.sortCriteria.global.some(
+      (criterion) => criterion.key === 'health'
+    )
+  )
+    return streams;
+  const scope = createHash('sha256')
+    .update(JSON.stringify(userData.presets))
+    .digest('hex');
+  let remaining = 2;
+  return Promise.all(
+    streams.map(async (stream) => {
+      if (!stream.url || !shouldProbeStream(stream)) return stream;
+      const headers = stream.requestHeaders ?? {};
+      const key = createHash('sha256')
+        .update(
+          JSON.stringify([scope, stream.url, Object.entries(headers).sort()])
+        )
+        .digest('hex');
+      const previous = await healthCache.get(key);
+      if (previous && previous.healthExpiresAt > Date.now())
+        return { ...stream, live: { ...stream.live, ...previous } };
+      const existing = healthRequests.get(key);
+      if (existing)
+        return { ...stream, live: { ...stream.live, ...(await existing) } };
+      if (
+        remaining <= 0 ||
+        activeHealthRequests >= 4 ||
+        !new URL(stream.url).pathname.toLowerCase().endsWith('.m3u8')
+      )
+        return { ...stream, live: { ...stream.live, healthStatus: 'unknown' } };
+      remaining--;
+      activeHealthRequests++;
+      const url = stream.url;
+      const request = (async (): Promise<Health> => {
+        const started = Date.now();
+        let status: Health['healthStatus'] = 'unknown';
+        try {
+          const response = await makeRequest(url, { timeout: 4000, headers });
+          try {
+            if (!response.ok) status = 'unavailable';
+            else if (response.body) {
+              const reader = response.body.getReader();
+              const decoder = new TextDecoder();
+              let text = '';
+              let bytes = 0;
+              while (bytes <= 128 * 1024) {
+                const chunk = await reader.read();
+                if (chunk.done) {
+                  text += decoder.decode();
+                  status =
+                    text.trimStart().startsWith('#EXTM3U') &&
+                    /#EXT(?:INF|-X-STREAM-INF):/.test(text)
+                      ? 'manifest-ok'
+                      : 'unknown';
+                  break;
+                }
+                bytes += chunk.value.byteLength;
+                if (bytes <= 128 * 1024)
+                  text += decoder.decode(chunk.value, { stream: true });
+              }
+              await reader.cancel().catch(() => {});
+            }
+          } finally {
+            if (!response.body?.locked)
+              await response.body?.cancel().catch(() => {});
+          }
+        } catch {
+          status = 'unavailable';
+        }
+        const result: Health = {
+          healthStatus: status,
+          healthCheckedAt: Date.now(),
+          healthExpiresAt: Date.now() + 60_000,
+          healthFailures:
+            status === 'unavailable' ? (previous?.healthFailures ?? 0) + 1 : 0,
+          responseTimeMs: Date.now() - started,
+        };
+        await healthCache.set(key, result, 15 * 60);
+        return result;
+      })();
+      healthRequests.set(key, request);
+      try {
+        return { ...stream, live: { ...stream.live, ...(await request) } };
+      } finally {
+        healthRequests.delete(key);
+        activeHealthRequests--;
+      }
+    })
+  );
+}
 
 function isProbeableUrl(url: string) {
   try {

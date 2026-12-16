@@ -1,4 +1,9 @@
 import pLimit from 'p-limit';
+import {
+  combineChannelSchedules,
+  mapWithEpgConcurrency,
+} from '../builtins/live-tv/epg.js';
+import { addonProvidesNativeEpg } from './epgProvider.js';
 import { ChannelNotFoundError } from '../utils/constants.js';
 import {
   createLogger,
@@ -31,7 +36,10 @@ import {
 import { PresetManager } from '../presets/index.js';
 import { FeatureControl } from '../utils/feature.js';
 import { StreamContext } from '../streams/index.js';
-import { enrichStreamsWithProbe } from '../streams/stream-probe.js';
+import {
+  enrichStreamsWithProbe,
+  enrichStreamsWithHealth,
+} from '../streams/stream-probe.js';
 import { applyLiveStreamWebHints } from '../streams/web-readiness.js';
 import {
   attachLiveMetadataToStreams,
@@ -367,6 +375,11 @@ export async function processStreams(
   }
 
   const sortStart = Date.now();
+  if (isLiveChannelType(type))
+    processedStreams = await enrichStreamsWithHealth(
+      processedStreams,
+      ctx.userData
+    );
   let finalStreams = await ctx.sorter.sort(processedStreams, context);
   sortMs = Date.now() - sortStart;
 
@@ -546,8 +559,16 @@ async function loadCanonicalChannelCandidate(
         metaType,
         candidate.metaId
       );
+      if (
+        channelMapping?.epgSource &&
+        channelMapping.epgMode &&
+        channelMapping.epgMode !== 'strict'
+      ) {
+        meta.videos = await loadConfiguredSchedules(ctx, channelMapping);
+      }
       const useSchedule =
         !channelMapping?.epgSource ||
+        (channelMapping.epgMode && channelMapping.epgMode !== 'strict') ||
         candidate.instanceId === channelMapping.epgSource.addonId;
       const group = getEffectiveChannelGroup(
         ctx.userData,
@@ -581,6 +602,37 @@ async function loadCanonicalChannelCandidate(
   }
 
   return mapped ?? { id: channelId, name: channelId };
+}
+
+async function loadConfiguredSchedules(
+  ctx: AIOStreamsContext,
+  mapping: NonNullable<ReturnType<typeof getChannelMapping>>
+): Promise<NonNullable<ParsedMeta['videos']>> {
+  const sources = mapping.epgSource
+    ? [mapping.epgSource, ...(mapping.epgFallbackSources ?? [])]
+    : [];
+  const schedules = await mapWithEpgConcurrency(
+    sources,
+    async (source) => {
+      const addon = ctx.addons.find(
+        (item) => item.instanceId === source.addonId
+      );
+      const manifest = ctx.manifests[source.addonId];
+      if (
+        !addon ||
+        !manifest ||
+        !addonProvidesNativeEpg(manifest, addon.resources)
+      )
+        return [];
+      const type = resolveAddonMetaType(ctx, source.addonId, constants.TV_TYPE);
+      if (!type) return [];
+      return (
+        (await new Wrapper(addon).getMeta(type, source.channelId)).videos ?? []
+      );
+    },
+    [] as NonNullable<ParsedMeta['videos']>
+  );
+  return combineChannelSchedules(schedules, mapping.epgMode);
 }
 
 async function resolveStreamChannelIdForAddon(
@@ -1167,6 +1219,16 @@ export async function getMeta(
       if (isLiveChannel) {
         meta.id = channelId;
         if (
+          channelMapping?.epgSource &&
+          channelMapping.epgMode &&
+          channelMapping.epgMode !== 'strict'
+        ) {
+          meta.videos = await loadConfiguredSchedules(ctx, channelMapping);
+          meta.behaviorHints = {
+            ...meta.behaviorHints,
+            hasScheduledVideos: meta.videos.length > 0,
+          };
+        } else if (
           channelMapping?.epgSource &&
           candidate.instanceId !== channelMapping.epgSource.addonId
         ) {

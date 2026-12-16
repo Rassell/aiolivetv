@@ -101,6 +101,47 @@ describe('prepared channel matching', () => {
     expect(canonical).toEqual(snapshot);
   });
 
+  it('explains accepted matches and rejects cross-country identities', () => {
+    const reasons: string[] = [];
+    expect(
+      getPreparedChannelMatchConfidence(
+        prepareChannelMatchCandidate({
+          id: 'stream',
+          name: 'BBC News HD',
+          country: 'gb',
+          language: 'en',
+        }),
+        prepareChannelMatchCandidate({
+          id: 'catalog:bbc',
+          name: 'BBC News',
+          country: 'GB',
+          language: 'en',
+        }),
+        reasons
+      )
+    ).toBeGreaterThanOrEqual(0.9);
+    expect(reasons).toContain('Normalized channel name');
+    expect(reasons).toContain('Same country');
+
+    const rejected: string[] = [];
+    expect(
+      getPreparedChannelMatchConfidence(
+        prepareChannelMatchCandidate({
+          id: 'stream',
+          name: 'BBC News',
+          country: 'us',
+        }),
+        prepareChannelMatchCandidate({
+          id: 'catalog:bbc',
+          name: 'BBC News',
+          country: 'gb',
+        }),
+        rejected
+      )
+    ).toBe(0);
+    expect(rejected).toEqual(['Different countries']);
+  });
+
   it('prioritizes normalized TVG IDs and guards short names', () => {
     const canonical = prepareChannelMatchCandidate({
       id: 'Shared&amp;ID',

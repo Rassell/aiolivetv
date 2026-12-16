@@ -998,6 +998,7 @@ const ENCODES = [
 ] as const;
 
 const SORT_CRITERIA = [
+  'health',
   'quality',
   'resolution',
   'language',
@@ -1027,6 +1028,7 @@ const SORT_CRITERIA = [
 
 /** Stream criteria supported by the Live TV configurator and pipeline. */
 export const LIVE_TV_SORT_CRITERIA = [
+  'health',
   'addon',
   'resolution',
   'language',
@@ -1067,6 +1069,16 @@ export const SORT_CRITERIA_DETAILS: Record<
     descendingDescription: string;
   }
 > = {
+  health: {
+    name: 'Stream Health (opt-in)',
+    defaultDirection: 'desc',
+    description:
+      'On demand, check up to two HLS manifests per stream request (no segments). Results expire after one minute. Unknown streams remain available; this does not prove playback compatibility.',
+    ascendingDescription:
+      'Unavailable streams first, then unknown and reachable manifests',
+    descendingDescription:
+      'Reachable manifests first, then unknown and unavailable streams; addon pinning is preserved',
+  },
   quality: {
     name: 'Quality',
     description: 'Sort by the quality of the stream',

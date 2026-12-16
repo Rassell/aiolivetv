@@ -168,6 +168,127 @@ describe('explicit EPG guide selection', () => {
     expect(result.cacheable).toBe(false);
     expect(fixture.fetch).not.toHaveBeenCalled();
   });
+
+  const mainVideos = [
+    {
+      id: 'main-one',
+      title: 'Main one',
+      startTime: '2026-10-21T10:00:00.000Z',
+      endTime: '2026-10-21T11:00:00.000Z',
+    },
+    {
+      id: 'main-two',
+      title: 'Main two',
+      startTime: '2026-10-21T12:00:00.000Z',
+      endTime: '2026-10-21T13:00:00.000Z',
+    },
+  ];
+  const backupVideos = [
+    {
+      id: 'backup-early',
+      title: 'Backup early',
+      startTime: '2026-10-21T10:30:00.000Z',
+      endTime: '2026-10-21T11:30:00.000Z',
+    },
+    {
+      id: 'backup-late',
+      title: 'Backup late',
+      startTime: '2026-10-21T13:00:00.000Z',
+      endTime: '2026-10-21T14:00:00.000Z',
+    },
+  ];
+
+  function guideContext(
+    epgMode: 'strict' | 'fallback' | 'merge',
+    preferredVideos = mainVideos
+  ) {
+    const ctx = context();
+    ctx.addons.push({
+      instanceId: 'backup',
+      name: 'Backup',
+    } as (typeof ctx.addons)[number]);
+    ctx.manifests.fixture!.behaviorHints = { epgProvider: true };
+    ctx.manifests.backup = {
+      catalogs: [
+        {
+          id: 'channels-backup',
+          name: 'Backup guide',
+          type: 'tv',
+          extra: [{ name: 'skip' }, { name: 'date' }],
+        },
+      ],
+      behaviorHints: { epgProvider: true },
+    } as unknown as (typeof ctx.manifests)[string];
+    ctx.userData.channelMappings = [
+      {
+        id: 'canonical',
+        epgSource: { addonId: 'fixture', channelId: 'channel:0' },
+        epgMode,
+        epgFallbackSources: [{ addonId: 'backup', channelId: 'channel:0' }],
+      },
+    ];
+    fixture.fetch.mockImplementation(async (_type, id, extras) => {
+      const skip = Number(new URLSearchParams(extras).get('skip') || 0);
+      if (skip > 0) return { metasDetailed: [] };
+      return {
+        metasDetailed: [
+          {
+            id: 'channel:0',
+            type: 'tv',
+            name: 'Channel',
+            videos: id === 'channels-backup' ? backupVideos : preferredVideos,
+          },
+        ],
+      };
+    });
+    return ctx;
+  }
+
+  it.each([
+    ['strict', ['Main one', 'Main two']],
+    ['fallback', ['Main one', 'Main two']],
+    ['merge', ['Main one', 'Main two', 'Backup late']],
+  ] as const)(
+    'combines backup schedules only through the %s policy',
+    async (epgMode, titles) => {
+      const result = await applyPreferredChannelGuides(
+        guideContext(epgMode),
+        [{ id: 'canonical', type: 'tv', name: 'Channel' }],
+        '2026-10-21'
+      );
+      expect(result.items[0].videos?.map((video) => video.title)).toEqual(
+        titles
+      );
+      expect(
+        result.items[0].videos?.every((video) =>
+          String(video.id).startsWith('canonical:epg:')
+        )
+      ).toBe(true);
+      expect(result.cacheable).toBe(true);
+    }
+  );
+
+  it('falls back only when the preferred guide has no programmes', async () => {
+    const strict = await applyPreferredChannelGuides(
+      guideContext('strict', []),
+      [{ id: 'canonical', type: 'tv', name: 'Channel' }],
+      '2026-10-21'
+    );
+    expect(strict.items[0].videos).toEqual([]);
+    expect(
+      fixture.fetch.mock.calls.some((call) => call[1] === 'channels-backup')
+    ).toBe(false);
+
+    const fallback = await applyPreferredChannelGuides(
+      guideContext('fallback', []),
+      [{ id: 'canonical', type: 'tv', name: 'Channel' }],
+      '2026-10-21'
+    );
+    expect(fallback.items[0].videos?.map((video) => video.title)).toEqual([
+      'Backup early',
+      'Backup late',
+    ]);
+  });
 });
 
 describe('merged Live TV pagination', () => {
@@ -259,6 +380,25 @@ describe('merged Live TV pagination', () => {
         .slice(0, 50)
         .map((item) => item.id)
     );
+  });
+
+  it('returns only the channels selected for a collection, in the saved order', async () => {
+    const ctx = context();
+    provideChannels(6, true);
+    ctx.userData.mergedCatalogs!.push({
+      id: 'news',
+      name: 'News',
+      type: 'tv',
+      enabled: true,
+      catalogIds: ['id=fixture.channels&type=tv'],
+      channelIds: ['channel:4', 'channel:0', 'missing'],
+    });
+    const response = await getMergedCatalog(ctx, 'tv', 'news');
+    expect(response.success).toBe(true);
+    expect(response.data.map((item) => item.id)).toEqual([
+      'channel:4',
+      'channel:0',
+    ]);
   });
 
   it('returns every channel exactly once in pages of 25 without rescanning sources', async () => {

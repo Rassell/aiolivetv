@@ -24,6 +24,9 @@ import { isLiveTvMarketplacePreset } from '@/constants/configure-menus';
 import { AddonCard } from './_components/addon-card';
 import { AddonModal } from './_components/addon-modal';
 import { MyAddons } from './_components/my-addons';
+import { useMode } from '@/context/mode';
+import { Button } from '@/components/ui/button';
+import { SettingsCard } from '@/components/shared/settings-card';
 
 export function AddonsMenu() {
   return (
@@ -34,6 +37,7 @@ export function AddonsMenu() {
 }
 
 function Content() {
+  const { easySetup, setupCountry, setupLanguage } = useMode();
   const { status } = useStatus();
   const { userData, setUserData } = useUserData();
   const { hasParent, isInherited } = useParentInheritance();
@@ -84,14 +88,30 @@ function Content() {
   }, [status, search, marketplaceCategoryFilter]);
 
   function handleAddPreset(preset: any) {
+    const defaults = Object.fromEntries(
+      (preset.OPTIONS || []).map((opt: any) => [
+        opt.id,
+        opt.forced ?? opt.default ?? undefined,
+      ])
+    );
+    if (easySetup && setupCountry.length === 2) {
+      for (const option of preset.OPTIONS || []) {
+        if (
+          !['region', 'countries', 'country'].includes(option.id) ||
+          option.forced !== undefined
+        )
+          continue;
+        const country =
+          preset.ID === 'iptv-org' && setupCountry === 'gb'
+            ? 'uk'
+            : setupCountry;
+        if (option.options?.some((choice: any) => choice.value === country))
+          defaults[option.id] = option.id === 'countries' ? [country] : country;
+      }
+    }
     setModalPreset(preset);
     setModalInitialValues({
-      options: Object.fromEntries(
-        (preset.OPTIONS || []).map((opt: any) => [
-          opt.id,
-          opt.forced ?? opt.default ?? undefined,
-        ])
-      ),
+      options: defaults,
     });
     setModalMode('add');
     setEditingAddonId(null);
@@ -175,6 +195,45 @@ function Content() {
 
   return (
     <>
+      {easySetup && (
+        <SettingsCard
+          title={
+            setupLanguage === 'pt-BR'
+              ? 'Escolha sua fonte'
+              : 'Choose your source'
+          }
+          description={
+            setupLanguage === 'pt-BR'
+              ? 'Use sua playlist, conta ou addon. Um guia XMLTV separado é opcional.'
+              : 'Use your playlist, account or addon. A separate XMLTV guide is optional.'
+          }
+        >
+          <div className="flex flex-wrap gap-2">
+            {[
+              'm3u',
+              'xtream',
+              'custom',
+              'tvheadend',
+              'pluto-tv',
+              'iptv-org',
+              'xmltv',
+            ].map((id) => {
+              const preset = status?.settings?.presets.find(
+                (item) => item.ID === id && !item.DISABLED
+              );
+              return preset ? (
+                <Button
+                  key={id}
+                  intent="gray-outline"
+                  onClick={() => handleAddPreset(preset)}
+                >
+                  {preset.NAME}
+                </Button>
+              ) : null;
+            })}
+          </div>
+        </SettingsCard>
+      )}
       <div className="flex items-center justify-between gap-2">
         <StaticTabs
           className="h-10 w-fit max-w-full border rounded-full"

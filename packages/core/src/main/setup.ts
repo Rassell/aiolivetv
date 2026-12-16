@@ -466,9 +466,17 @@ export function buildResources(ctx: AIOStreamsContext): void {
   if (liveTvMerged) {
     ctx.userData.mergedCatalogs = [
       liveTvMerged,
-      ...(ctx.userData.mergedCatalogs ?? []).filter(
-        (catalog) => !isLiveTvMergedCatalogId(catalog.id)
-      ),
+      ...(ctx.userData.mergedCatalogs ?? [])
+        .filter((catalog) => !isLiveTvMergedCatalogId(catalog.id))
+        .map((catalog) =>
+          catalog.channelIds
+            ? {
+                ...catalog,
+                type: constants.TV_TYPE,
+                catalogIds: liveTvMerged.catalogIds,
+              }
+            : catalog
+        ),
     ];
   }
 

@@ -984,6 +984,18 @@ describe('Channels prepared matching', () => {
     expect(prepareChannelMatchCandidate).toHaveBeenCalledTimes(5);
   });
 
+  it('explains each automatic binding with the reasons that matched it', async () => {
+    fixture.epg = true;
+    const channels = await scan(true);
+    expect(channels[0].mappings[0]).toMatchObject({
+      channelId: 'bbc-stream',
+      matchReasons: expect.arrayContaining(['Matching channel ID']),
+    });
+    expect(channels[0].mappings[0].matchReasons).not.toContain(
+      'Different countries'
+    );
+  });
+
   it('lists all unlinked stream channels for manual selection without scoring, including rejected suggestions', async () => {
     fixture.epg = true;
     const channels = await scan(false, true, 'bbc');

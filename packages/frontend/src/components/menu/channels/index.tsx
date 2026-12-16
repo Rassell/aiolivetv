@@ -14,6 +14,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { PageControls } from '@/components/shared/page-controls';
 import { PRODUCT_DOCS_URL } from '@/constants/branding';
 import { PageWrapper } from '@/components/shared/page-wrapper';
+import { MergedCatalogsCard } from '../addons/_components/merged-catalogs';
 import { SettingsCard } from '@/components/shared/settings-card';
 import {
   ConfirmationDialog,
@@ -720,7 +721,9 @@ export function ChannelsMenu() {
     name: string,
     poster: string,
     group: string,
-    epgSource?: ChannelInfo['epgSource']
+    epgSource?: ChannelInfo['epgSource'],
+    epgMode?: ChannelInfo['epgMode'],
+    epgFallbackSources?: ChannelInfo['epgFallbackSources']
   ) => {
     setCustomizedIds((current) => new Set(current).add(channelId));
     updateChannel(
@@ -731,6 +734,8 @@ export function ChannelsMenu() {
         poster: poster || null,
         group: normalizeChannelGroup(group) || channel.sourceGroup,
         epgSource,
+        epgMode,
+        epgFallbackSources,
       }),
       [channelId]
     );
@@ -991,6 +996,7 @@ export function ChannelsMenu() {
     !query.isFetching;
   return (
     <PageWrapper className="space-y-4 p-4 sm:p-8">
+      <MergedCatalogsCard channels={channels} />
       <div className="flex w-full items-center">
         <div>
           <h2>Channels</h2>

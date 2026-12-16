@@ -253,6 +253,11 @@ export function ChannelMappingModal({
                       {mappingStatus(mapping)}
                       {mapping.canStream ? ' · streams' : ''}
                     </p>
+                    {!manual && mapping.matchReasons?.length ? (
+                      <p className="mt-1 text-xs text-[--muted]">
+                        {mapping.matchReasons.join(' · ')}
+                      </p>
+                    ) : null}
                     {declaredSummary ? (
                       <p className="mt-0.5 truncate text-xs text-sky-400/90">
                         {declaredSummary}

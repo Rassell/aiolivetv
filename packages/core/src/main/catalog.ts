@@ -40,7 +40,10 @@ import {
   isLiveTvMergedCatalogId,
   isMergedCatalogId,
 } from './liveTvMergedCatalog.js';
-import { LIVE_TV_CATALOG_PAGE_SIZE } from '../builtins/live-tv/epg.js';
+import {
+  LIVE_TV_CATALOG_PAGE_SIZE,
+  combineChannelSchedules,
+} from '../builtins/live-tv/epg.js';
 import { config as appConfig } from '../config/index.js';
 import { addonProvidesNativeEpg } from './epgProvider.js';
 import { isSportsCatalogId } from '../utils/identity.js';
@@ -67,14 +70,20 @@ export async function applyPreferredChannelGuides(
         (mapping) =>
           mapping.epgSource && items.some((item) => item.id === mapping.id)
       )
-      .map((mapping) => [mapping.id, mapping.epgSource!])
+      .map((mapping) => [mapping.id, mapping])
   );
   if (!selected.size) return { items, cacheable: true };
+  const selectedSources = [...selected.values()].flatMap((mapping) => [
+    mapping.epgSource!,
+    ...(mapping.epgMode && mapping.epgMode !== 'strict'
+      ? (mapping.epgFallbackSources ?? [])
+      : []),
+  ]);
   const guides = new Map<string, Meta>();
   let cacheable = true;
   const deadline = Date.now() + appConfig.resources.timeouts.catalog;
   await Promise.all(
-    [...new Set([...selected.values()].map((source) => source.addonId))].map(
+    [...new Set(selectedSources.map((source) => source.addonId))].map(
       async (addonId) => {
         const addon = ctx.addons.find(
           (candidate) => candidate.instanceId === addonId
@@ -89,7 +98,7 @@ export async function applyPreferredChannelGuides(
           return;
         }
         const targetIds = new Set(
-          [...selected.values()]
+          selectedSources
             .filter((source) => source.addonId === addonId)
             .map((source) => source.channelId)
         );
@@ -128,10 +137,19 @@ export async function applyPreferredChannelGuides(
   return {
     cacheable,
     items: items.map((item) => {
-      const source = selected.get(item.id);
-      if (!source) return item;
-      const guide = guides.get(`${source.addonId}\0${source.channelId}`);
-      const videos = (guide?.videos ?? []).map((video) => ({
+      const mapping = selected.get(item.id);
+      if (!mapping) return item;
+      const sources = [
+        mapping.epgSource!,
+        ...(mapping.epgFallbackSources ?? []),
+      ];
+      const videos = combineChannelSchedules(
+        sources.map(
+          (source) =>
+            guides.get(`${source.addonId}\0${source.channelId}`)?.videos
+        ),
+        mapping.epgMode
+      ).map((video) => ({
         ...video,
         id:
           typeof video.startTime === 'string'
@@ -316,7 +334,10 @@ export async function fetchRawCatalogItems(
       actualType,
       catalogId,
       extrasString,
-      { bypassCache: ctx.options?.bypassCatalogCache, signal: ctx.options?.scanSignal }
+      {
+        bypassCache: ctx.options?.bypassCatalogCache,
+        signal: ctx.options?.scanSignal,
+      }
     );
     logger.debug(
       {
@@ -808,6 +829,7 @@ export async function getMergedCatalog(
   const configHash = getSimpleTextHash(
     JSON.stringify({
       catalogIds: mergedCatalog.catalogIds,
+      channelIds: mergedCatalog.channelIds,
       deduplicationMethods: mergedCatalog.deduplicationMethods,
       mergeMethod: mergedCatalog.mergeMethod,
       ...(isLiveMerged
@@ -1237,6 +1259,13 @@ export async function getMergedCatalog(
       !modification?.shuffle && !modification?.reverse,
       isLiveTvMergedCatalogId(id)
     );
+    if (mergedCatalog.channelIds) {
+      const byId = new Map(allItems.map((item) => [item.id, item]));
+      allItems = [...new Set(mergedCatalog.channelIds)].flatMap((channelId) => {
+        const item = byId.get(channelId);
+        return item ? [item] : [];
+      });
+    }
     if (isLiveMerged) {
       const catalog = {
         success: true,

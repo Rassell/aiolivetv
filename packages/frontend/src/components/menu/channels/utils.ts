@@ -214,6 +214,12 @@ export function buildVisibleChannelMappings(
                 id: channel.id,
                 canonicalAddonId: channel.canonicalAddonId,
                 ...(channel.epgSource ? { epgSource: channel.epgSource } : {}),
+                ...(channel.epgSource && channel.epgMode
+                  ? {
+                      epgMode: channel.epgMode,
+                      epgFallbackSources: channel.epgFallbackSources,
+                    }
+                  : {}),
                 enabled: channel.enabled,
                 ...(customized
                   ? {

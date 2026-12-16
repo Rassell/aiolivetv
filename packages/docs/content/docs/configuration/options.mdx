@@ -10,14 +10,23 @@ import { Callout } from 'fumadocs-ui/components/callout';
   Xtream](/guides/sources) and [Channels](/guides/channels).
 </Callout>
 
-The configurator at `/stremio/configure` has six pages. Filters, Services,
-Sorting and Proxy from AIOStreams are **not** shown: live channels are mapped
-on **Channels**, not ranked like torrents.
+The configurator at `/stremio/configure` has eight pages: About, Services,
+Addons, Channels, Sorting, Formatter, Miscellaneous and Save & Install. Filters
+and Proxy from AIOStreams are **not** shown: live channels are mapped on
+**Channels**, not ranked like torrents.
 
 ## About
 
 Pick **Simple** or **Advanced**. Simple hides extra formatter and miscellaneous
 controls. Sign in here if you already have a UUID and password.
+
+**Start guided setup** (Simple mode) adds a three-step strip above every page:
+**1. Add sources → 2. Test and review channels → 3. Save and install**. Choose
+**English** or **Português (Brasil)** for the strip, and optionally set a
+two-letter **suggested country**. The country preselects the matching region,
+country or country list when you add IPTV-org, IPTV-EPG, Pluto TV and similar
+sources; it never overrides forced options. Guided setup only changes the UI and
+new-source defaults — every decision still lands in the draft and needs **Save**.
 
 Templates appear only when the instance loads some (`TEMPLATE_URLS` or files
 under `data/templates/`). AIOLiveTV does not ship torrent/Usenet templates.
@@ -33,6 +42,9 @@ On each addon:
 - **Timeout** — how long to wait for catalog, meta and stream
 - **Resources** — leave the defaults unless you only want **Stream** from that
   source (so its channels are not listed twice)
+- **Test source** — fetches the source once and reports channel, stream and
+  programme counts before you add or update it. It does not replace the
+  installed list and does not run matching.
 
 **Installed** lists your sources. Refresh catalogues, reorder them, rename them,
 or turn one off without deleting it. Advanced users can use
@@ -46,8 +58,20 @@ sources. High-confidence matches (`tvg-id`, then normalised name) apply
 automatically; weaker hits stay as suggestions.
 
 You can enable or disable a channel, accept or reject a suggestion, add a
-manual mapping, and change stream order. Nothing is persisted until **Save**.
-See [Channels](/guides/channels).
+manual mapping, choose a **guide policy** per channel (strict, fallback or
+merge) and change stream order. Each automatic or suggested mapping lists the
+reasons behind its score (matching id, normalised name, country, language,
+category, logo); mismatched countries never merge. Nothing is persisted until
+**Save**. See [Channels](/guides/channels).
+
+## Sorting
+
+One shared order for every Live TV stream, with the same editor used by
+AIOStreams. Supported criteria are **stream health** (opt-in), addon priority,
+resolution, language, codec, visual tags, audio tags, audio channels and
+bitrate. Preferred values are chosen on the same page and evaluated from top to
+bottom; addon pinning still wins. See
+[Channels → Stream ordering](/guides/channels#stream-ordering).
 
 ## Formatter
 

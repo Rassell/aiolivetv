@@ -61,6 +61,14 @@ from the server running AIOLiveTV, not just the device running Stremio.
 
   </Accordion>
 
+  <Accordion title="A stream was not suggested for a channel">
+    Check the **match reasons** in the mapping dialog — automatic and suggested matches explain their score. Two sources with different countries are never merged, even with identical names. Review the guide or link the stream manually. See [Matching](/guides/sources#matching).
+  </Accordion>
+
+  <Accordion title="Stream health shows 'unknown' or is not used">
+    Health is opt-in: add the **Stream Health** criterion on **Sorting**. It only checks up to two HLS manifests per stream request, never media segments, and reuses verdicts for a minute. Sources that are not `.m3u8`, checks skipped by the per-request limit and timeouts appear as **unknown** and remain playable. Health never guarantees that the player can decode a stream.
+  </Accordion>
+
   <Accordion title="Streams are slow to appear">
     AIOLiveTV waits for the configured addons to respond before returning streams. If one source is slow, playback options are delayed.
 

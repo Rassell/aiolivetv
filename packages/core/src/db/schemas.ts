@@ -375,6 +375,8 @@ const MergedCatalog = z.object({
   name: z.string().min(1), // name of the merged catalog
   type: z.string().min(1), // the type of the merged catalog (movie, series, etc.)
   catalogIds: z.array(z.string().min(1)), // array of catalog ids to merge (format: "id=encode(id)&type=encode(type)") // encoded to handle incorrect splitting
+  /** Optional ordered channel selection; bindings remain in channelMappings. */
+  channelIds: z.array(z.string().min(1)).max(50_000).optional(),
   enabled: z.boolean().optional(), // enable or disable the merged catalog
   deduplicationMethods: z.array(z.enum(['id', 'title'])).optional(), // deduplication methods to apply in order
   mergeMethod: z
@@ -913,6 +915,9 @@ export const LiveStreamMetadataSchema = z.object({
   replayAvailable: z.boolean().optional(),
   catchupDays: z.number().optional(),
   healthStatus: z.string().optional(),
+  healthCheckedAt: z.number().optional(),
+  healthExpiresAt: z.number().optional(),
+  healthFailures: z.number().optional(),
   responseTimeMs: z.number().optional(),
 });
 

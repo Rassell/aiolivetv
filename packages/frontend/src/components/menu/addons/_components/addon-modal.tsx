@@ -6,7 +6,9 @@ import TemplateOption from '../../../shared/template-option';
 import MarkdownLite from '../../../shared/markdown-lite';
 import { useMode } from '@/context/mode';
 import { toast } from 'sonner';
-import { api } from '@/lib/api';
+import { api, fetchChannels, type ChannelsResponse } from '@/lib/api';
+import { useUserData } from '@/context/userData';
+import { sourceActions } from '../../channels/utils';
 import { Switch } from '../../../ui/switch';
 
 export function AddonModal({
@@ -24,7 +26,13 @@ export function AddonModal({
   initialValues?: Record<string, any>;
   onSubmit: (values: Record<string, any>) => void;
 }) {
-  const { mode: configMode } = useMode();
+  const { mode: configMode, easySetup, setupLanguage } = useMode();
+  const { userData } = useUserData();
+  const [sourceTest, setSourceTest] = useState<{
+    options: string;
+    data: ChannelsResponse;
+  } | null>(null);
+  const testRequest = useRef<AbortController | null>(null);
   const [values, setValues] = useState<Record<string, any>>(initialValues);
   const [testingConnection, setTestingConnection] = useState(false);
   const [epgDiscovery, setEpgDiscovery] = useState<{
@@ -37,6 +45,7 @@ export function AddonModal({
     if (open) {
       setValues(initialValues);
       setEpgDiscovery(null);
+      setSourceTest(null);
     } else {
       // when closing, delay the reset to allow the animation to finish
       // so that the user doesn't see the values being reset
@@ -47,8 +56,60 @@ export function AddonModal({
     return () => {
       epgRequest.current?.abort();
       epgRequest.current = null;
+      testRequest.current?.abort();
+      testRequest.current = null;
     };
   }, [open, initialValues]);
+  useEffect(() => {
+    testRequest.current?.abort();
+    testRequest.current = null;
+    setTestingConnection(false);
+  }, [values.options]);
+
+  async function handleSourceTest() {
+    const controller = new AbortController();
+    testRequest.current?.abort();
+    testRequest.current = controller;
+    setTestingConnection(true);
+    setSourceTest(null);
+    const instanceId = crypto.randomUUID();
+    const options = JSON.stringify(values.options);
+    try {
+      const data = await fetchChannels(
+        {
+          ...userData,
+          presets: [
+            ...userData.presets,
+            {
+              type: presetMetadata.ID,
+              instanceId,
+              enabled: true,
+              options: values.options,
+            },
+          ],
+        },
+        {
+          refresh: true,
+          testOnly: true,
+          refreshPresets: [instanceId],
+          signal: controller.signal,
+        }
+      );
+      if (!controller.signal.aborted) setSourceTest({ options, data });
+    } catch {
+      if (!controller.signal.aborted)
+        toast.error(
+          setupLanguage === 'pt-BR'
+            ? 'Não foi possível testar a fonte. Verifique os campos e tente novamente.'
+            : 'Could not test the source. Check the fields and try again.'
+        );
+    } finally {
+      if (testRequest.current === controller) {
+        setTestingConnection(false);
+        testRequest.current = null;
+      }
+    }
+  }
   let dynamicOptions: Option[] = presetMetadata?.OPTIONS || [];
   if (configMode === 'noob') {
     dynamicOptions = dynamicOptions.filter((opt: any) => {
@@ -285,6 +346,40 @@ export function AddonModal({
             )}
           </div>
         ))}
+        {easySetup && (
+          <div className="space-y-2">
+            <Button
+              type="button"
+              intent="primary-subtle"
+              disabled={!allRequiredFilled || testingConnection}
+              onClick={handleSourceTest}
+            >
+              {setupLanguage === 'pt-BR'
+                ? 'Testar fonte antes de adicionar'
+                : 'Test source before adding'}
+            </Button>
+            {testingConnection && testRequest.current && (
+              <Button
+                type="button"
+                intent="gray-outline"
+                onClick={() => {
+                  testRequest.current?.abort();
+                  setTestingConnection(false);
+                }}
+              >
+                {setupLanguage === 'pt-BR' ? 'Cancelar teste' : 'Cancel test'}
+              </Button>
+            )}
+            {sourceTest?.options === JSON.stringify(values.options) &&
+              sourceTest.data.sources.map((source) => (
+                <p key={source.instanceId} className="text-sm" role="status">
+                  {source.ok
+                    ? `${source.channelCount} channels · ${source.streamCount} streams · ${source.programCount ?? 0} programmes`
+                    : sourceActions[source.issue ?? 'unavailable']}
+                </p>
+              ))}
+          </div>
+        )}
         <Button
           className="w-full mt-2"
           type="submit"

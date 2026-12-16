@@ -554,6 +554,7 @@ router.post(
           Candidate & {
             channelId: string;
             confidence: number;
+            matchReasons?: string[];
             enabled: boolean;
             url?: string;
             headers?: Record<string, string>;
@@ -1190,7 +1191,8 @@ router.post(
         channel: Channel,
         candidate: Candidate,
         confidence: number,
-        enabled = true
+        enabled = true,
+        matchReasons?: string[]
       ) => {
         if (!candidate.canStream) return;
         channel.mappings.push({
@@ -1200,6 +1202,7 @@ router.post(
             : undefined,
           channelId: candidate.id,
           confidence,
+          ...(matchReasons?.length ? { matchReasons } : {}),
           enabled,
           declared: declaredForCandidate(candidate),
         });
@@ -1453,8 +1456,12 @@ router.post(
           if (bindsOwnCatalogStreams(candidate)) continue;
           if (assigned.has(candidateKey(candidate.addonId, candidate.id)))
             continue;
-          let best: { channel: Channel; confidence: number } | undefined;
-          let suggestion: { channel: Channel; confidence: number } | undefined;
+          let best:
+            | { channel: Channel; confidence: number; reasons: string[] }
+            | undefined;
+          let suggestion:
+            | { channel: Channel; confidence: number; reasons: string[] }
+            | undefined;
           if (await matchingCheckpoint()) {
             for (const channel of channels) {
               if (
@@ -1466,27 +1473,29 @@ router.post(
               )
                 continue;
               if (!(await nextMatchingPair())) break;
+              const reasons: string[] = [];
               const confidence = getPreparedChannelMatchConfidence(
                 prepareCandidate(candidate),
-                prepareCanonical(channel)
+                prepareCanonical(channel),
+                reasons
               );
               if (
                 confidence > 0 &&
                 (!suggestion || confidence > suggestion.confidence)
               ) {
-                suggestion = { channel, confidence };
+                suggestion = { channel, confidence, reasons };
               }
               if (
                 isHighConfidenceChannelMatch(confidence) &&
                 (!best || confidence > best.confidence)
               )
-                best = { channel, confidence };
+                best = { channel, confidence, reasons };
             }
           }
           if (!(await matchingCheckpoint())) break;
           if (best) {
             if (!isRejected(best.channel.id, candidate)) {
-              addStreamSource(best.channel, candidate, 1);
+              addStreamSource(best.channel, candidate, 1, true, best.reasons);
             }
           } else if (
             suggestion &&
@@ -1496,7 +1505,9 @@ router.post(
             addStreamSource(
               suggestion.channel,
               candidate,
-              suggestion.confidence
+              suggestion.confidence,
+              true,
+              suggestion.reasons
             );
           } else if (candidate.contributesChannels) {
             const channel: Channel = {
@@ -1553,6 +1564,8 @@ router.post(
             return {
               ...channel,
               epgSource: configured?.epgSource,
+              epgMode: configured?.epgMode,
+              epgFallbackSources: configured?.epgFallbackSources,
               availableEpgSources: alternativesFor
                 ? [...candidates.values()]
                     .filter(

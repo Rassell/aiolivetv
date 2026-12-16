@@ -24,8 +24,12 @@ import { LuMerge } from 'react-icons/lu';
 import { BiEdit, BiTrash } from 'react-icons/bi';
 import { FaPlus } from 'react-icons/fa';
 import { toast } from 'sonner';
+import { Switch } from '../../../ui/switch';
 
-export function MergedCatalogsCard() {
+export function MergedCatalogsCard({
+  channels,
+}: { channels?: Array<{ id: string; name: string }> } = {}) {
+  const collections = channels !== undefined;
   const { userData, setUserData } = useUserData();
   const { status } = useStatus();
   const maxMergedCatalogSources =
@@ -69,7 +73,9 @@ export function MergedCatalogsCard() {
     },
   });
 
-  const mergedCatalogs = userData.mergedCatalogs || [];
+  const mergedCatalogs = (userData.mergedCatalogs || []).filter((catalog) =>
+    collections ? !!catalog.channelIds : !catalog.channelIds
+  );
 
   const capitalise = (str: string | undefined) => {
     if (!str) return '';
@@ -150,7 +156,7 @@ export function MergedCatalogsCard() {
   const openAddModal = () => {
     setEditingMergedCatalog(null);
     setName('');
-    setType('movie');
+    setType(collections ? 'tv' : 'movie');
     setSelectedCatalogs([]);
     setDedupeMethods(['id']);
     setMergeMethod('sequential');
@@ -163,7 +169,9 @@ export function MergedCatalogsCard() {
     setEditingMergedCatalog(mergedCatalog);
     setName(mergedCatalog.name);
     setType(mergedCatalog.type);
-    setSelectedCatalogs(mergedCatalog.catalogIds);
+    setSelectedCatalogs(
+      collections ? (mergedCatalog.channelIds ?? []) : mergedCatalog.catalogIds
+    );
     setDedupeMethods(mergedCatalog.deduplicationMethods ?? ['id']);
     setMergeMethod(mergedCatalog.mergeMethod ?? 'sequential');
     setCatalogSearch('');
@@ -180,11 +188,11 @@ export function MergedCatalogsCard() {
       toast.error('Type is required');
       return;
     }
-    if (selectedCatalogs.length < 2) {
+    if (!collections && selectedCatalogs.length < 2) {
       toast.error('Select at least 2 catalogs to merge');
       return;
     }
-    if (selectedCatalogs.length > maxMergedCatalogSources) {
+    if (!collections && selectedCatalogs.length > maxMergedCatalogSources) {
       toast.error(
         `Maximum ${maxMergedCatalogSources} source catalogs allowed per merged catalog`
       );
@@ -210,7 +218,8 @@ export function MergedCatalogsCard() {
                 ...mc,
                 name: name.trim(),
                 type: type.trim(),
-                catalogIds: selectedCatalogs,
+                catalogIds: collections ? [] : selectedCatalogs,
+                ...(collections ? { channelIds: selectedCatalogs } : {}),
                 deduplicationMethods:
                   dedupeMethods.length > 0 ? dedupeMethods : undefined,
                 mergeMethod: mergeMethod ?? 'sequential',
@@ -229,7 +238,8 @@ export function MergedCatalogsCard() {
             id: newId,
             name: name.trim(),
             type: type.trim(),
-            catalogIds: selectedCatalogs,
+            catalogIds: collections ? [] : selectedCatalogs,
+            ...(collections ? { channelIds: selectedCatalogs } : {}),
             enabled: true,
             deduplicationMethods:
               dedupeMethods.length > 0 ? dedupeMethods : undefined,
@@ -255,9 +265,13 @@ export function MergedCatalogsCard() {
 
   return (
     <SettingsCard
-      title="Merged Catalogs"
+      title={collections ? 'Channel collections' : 'Merged Catalogs'}
       id="mergedCatalogs"
-      description="Combine multiple catalogs into a single merged catalog. Useful for creating custom collections from different sources."
+      description={
+        collections
+          ? 'Create Favorites, News or other Stremio catalogs. Channels can belong to multiple collections; selection order is catalog order. Changes stay in the draft until Save.'
+          : 'Combine multiple catalogs into a single merged catalog. Useful for creating custom collections from different sources.'
+      }
       action={
         <IconButton
           size="sm"
@@ -289,12 +303,29 @@ export function MergedCatalogsCard() {
                         {mc.name}
                       </h3>
                       <p className="text-xs text-[var(--muted-foreground)]">
-                        {capitalise(mc.type)} • {mc.catalogIds.length} catalogs
+                        {collections
+                          ? `${mc.channelIds?.length ?? 0} channels`
+                          : `${capitalise(mc.type)} • ${mc.catalogIds.length} catalogs`}
                       </p>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {collections && (
+                      <Switch
+                        aria-label={`Show ${mc.name} in Stremio`}
+                        value={mc.enabled !== false}
+                        onValueChange={(enabled) =>
+                          setUserData((current) => ({
+                            ...current,
+                            mergedCatalogs: current.mergedCatalogs?.map(
+                              (item) =>
+                                item.id === mc.id ? { ...item, enabled } : item
+                            ),
+                          }))
+                        }
+                      />
+                    )}
                     <IconButton
                       className="h-8 w-8"
                       icon={<BiEdit />}
@@ -313,7 +344,11 @@ export function MergedCatalogsCard() {
                 </div>
 
                 {/* Settings accordion */}
-                <Accordion type="single" collapsible className="mt-2">
+                <Accordion
+                  type="single"
+                  collapsible
+                  className={collections ? 'hidden' : 'mt-2'}
+                >
                   <AccordionItem value="settings">
                     <AccordionTrigger>
                       <div className="flex items-center justify-center md:justify-between w-full">
@@ -419,7 +454,13 @@ export function MergedCatalogsCard() {
         open={modalOpen}
         onOpenChange={setModalOpen}
         title={
-          editingMergedCatalog ? 'Edit Merged Catalog' : 'Create Merged Catalog'
+          collections
+            ? editingMergedCatalog
+              ? 'Edit collection'
+              : 'Create collection'
+            : editingMergedCatalog
+              ? 'Edit Merged Catalog'
+              : 'Create Merged Catalog'
         }
       >
         <form
@@ -431,262 +472,324 @@ export function MergedCatalogsCard() {
         >
           <TextInput
             label="Name"
-            placeholder="e.g., My Combined Movies"
+            placeholder={
+              collections
+                ? 'Favorites / News / Sports'
+                : 'e.g., My Combined Movies'
+            }
             value={name}
             onValueChange={setName}
           />
 
-          <TextInput
-            label="Type"
-            placeholder="e.g., movie, series, anime"
-            help="The content type for this merged catalog (e.g., movie, series, anime, tv)"
-            value={type}
-            onValueChange={setType}
-          />
+          {collections ? (
+            <>
+              <Combobox
+                multiple
+                virtualized
+                label="Channels (selection order)"
+                emptyMessage="No channels found"
+                value={selectedCatalogs}
+                onValueChange={setSelectedCatalogs}
+                options={[
+                  ...(channels ?? []).map((channel) => ({
+                    value: channel.id,
+                    label: channel.name,
+                  })),
+                  ...selectedCatalogs
+                    .filter(
+                      (id) => !channels?.some((channel) => channel.id === id)
+                    )
+                    .map((id) => ({
+                      value: id,
+                      label: 'Saved channel (currently unavailable)',
+                    })),
+                ]}
+              />
+              <Combobox
+                virtualized
+                label="Move a selected channel to the beginning"
+                emptyMessage="Select channels first"
+                value={[]}
+                onValueChange={(values) => {
+                  const id = values[0];
+                  if (id)
+                    setSelectedCatalogs((current) => [
+                      id,
+                      ...current.filter((item) => item !== id),
+                    ]);
+                }}
+                options={selectedCatalogs.map((id, index) => ({
+                  value: id,
+                  label: `${index + 1}. ${channels?.find((channel) => channel.id === id)?.name ?? 'Unavailable channel'}`,
+                }))}
+              />
+            </>
+          ) : (
+            <>
+              <TextInput
+                label="Type"
+                placeholder="e.g., movie, series, anime"
+                help="The content type for this merged catalog (e.g., movie, series, anime, tv)"
+                value={type}
+                onValueChange={setType}
+              />
 
-          {/* Advanced Catalog Selector */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-sm font-medium">Catalogs to Merge</label>
-              <span className="text-xs text-[--muted]">
-                {selectedCatalogs.length} selected
-              </span>
-            </div>
+              {/* Advanced Catalog Selector */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-sm font-medium">
+                    Catalogs to Merge
+                  </label>
+                  <span className="text-xs text-[--muted]">
+                    {selectedCatalogs.length} selected
+                  </span>
+                </div>
 
-            {/* Search */}
-            <TextInput
-              placeholder="Search catalogs..."
-              value={catalogSearch}
-              onValueChange={setCatalogSearch}
-            />
+                {/* Search */}
+                <TextInput
+                  placeholder="Search catalogs..."
+                  value={catalogSearch}
+                  onValueChange={setCatalogSearch}
+                />
 
-            {/* Catalog list with collapsible addons */}
-            <div className="border rounded-[--radius-md] h-64 overflow-y-auto">
-              {Object.keys(filteredCatalogsByAddon).length === 0 ? (
-                <p className="text-sm text-[--muted] text-center py-8">
-                  {catalogSearch
-                    ? 'No catalogs match your search'
-                    : 'No catalogs available'}
-                </p>
-              ) : (
-                Object.entries(filteredCatalogsByAddon).map(
-                  ([addonName, catalogs]) => {
-                    const isExpanded = expandedAddons.has(addonName);
-                    return (
-                      <div key={addonName} className="border-b last:border-b-0">
-                        {/* Addon header - clickable to expand/collapse */}
-                        <div
-                          onClick={() => toggleAddonExpanded(addonName)}
-                          className="px-3 py-2 bg-[var(--subtle)] cursor-pointer hover:bg-[var(--subtle-highlight)] flex items-center justify-between"
-                        >
-                          <div className="flex items-center gap-2">
-                            <svg
-                              className={`w-4 h-4 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              stroke="currentColor"
-                              strokeWidth={2}
+                {/* Catalog list with collapsible addons */}
+                <div className="border rounded-[--radius-md] h-64 overflow-y-auto">
+                  {Object.keys(filteredCatalogsByAddon).length === 0 ? (
+                    <p className="text-sm text-[--muted] text-center py-8">
+                      {catalogSearch
+                        ? 'No catalogs match your search'
+                        : 'No catalogs available'}
+                    </p>
+                  ) : (
+                    Object.entries(filteredCatalogsByAddon).map(
+                      ([addonName, catalogs]) => {
+                        const isExpanded = expandedAddons.has(addonName);
+                        return (
+                          <div
+                            key={addonName}
+                            className="border-b last:border-b-0"
+                          >
+                            {/* Addon header - clickable to expand/collapse */}
+                            <div
+                              onClick={() => toggleAddonExpanded(addonName)}
+                              className="px-3 py-2 bg-[var(--subtle)] cursor-pointer hover:bg-[var(--subtle-highlight)] flex items-center justify-between"
                             >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M9 5l7 7-7 7"
-                              />
-                            </svg>
-                            <span className="text-xs font-semibold text-[var(--muted-foreground)] uppercase tracking-wide">
-                              {addonName}
-                            </span>
+                              <div className="flex items-center gap-2">
+                                <svg
+                                  className={`w-4 h-4 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                  stroke="currentColor"
+                                  strokeWidth={2}
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    d="M9 5l7 7-7 7"
+                                  />
+                                </svg>
+                                <span className="text-xs font-semibold text-[var(--muted-foreground)] uppercase tracking-wide">
+                                  {addonName}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <span className="text-xs text-[var(--muted-foreground)]">
+                                  {catalogs.length} catalog
+                                  {catalogs.length !== 1 ? 's' : ''}
+                                </span>
+                              </div>
+                            </div>
+                            {/* Catalogs in this addon - shown only when expanded */}
+                            {isExpanded &&
+                              catalogs.map((catalog) => {
+                                const isSelected = selectedCatalogs.includes(
+                                  catalog.value
+                                );
+                                return (
+                                  <div
+                                    key={catalog.value}
+                                    onClick={() => toggleCatalog(catalog.value)}
+                                    className={`flex items-center gap-3 px-3 py-2 cursor-pointer transition-colors ${
+                                      isSelected
+                                        ? 'bg-[var(--brand-subtle)] hover:bg-[var(--brand-subtle)]'
+                                        : 'hover:bg-[var(--subtle-highlight)]'
+                                    } ${catalog.isDisabled ? 'opacity-60' : ''}`}
+                                  >
+                                    <div
+                                      className={`w-4 h-4 rounded border-2 flex items-center justify-center flex-shrink-0 transition-colors ${
+                                        isSelected
+                                          ? 'bg-[var(--brand)] border-[var(--brand)]'
+                                          : 'border-[var(--muted)]'
+                                      }`}
+                                    >
+                                      {isSelected && (
+                                        <svg
+                                          className="w-3 h-3 text-white"
+                                          fill="none"
+                                          viewBox="0 0 24 24"
+                                          stroke="currentColor"
+                                          strokeWidth={3}
+                                        >
+                                          <path
+                                            strokeLinecap="round"
+                                            strokeLinejoin="round"
+                                            d="M5 13l4 4L19 7"
+                                          />
+                                        </svg>
+                                      )}
+                                    </div>
+                                    <div className="flex-1 min-w-0">
+                                      <span
+                                        className={`text-sm font-medium truncate block ${catalog.isDisabled ? 'text-[var(--muted-foreground)]' : ''}`}
+                                      >
+                                        {catalog.name}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                                      {catalog.isDisabled && (
+                                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-orange-800/20 border border-orange-500/50 text-orange-300">
+                                          Disabled
+                                        </span>
+                                      )}
+                                      <span className="text-xs px-2 py-0.5 rounded-full text-[var(--muted-foreground)] bg-brand-800/20 border border-brand-500/50">
+                                        {capitalise(catalog.catalogType)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })}
                           </div>
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs text-[var(--muted-foreground)]">
-                              {catalogs.length} catalog
-                              {catalogs.length !== 1 ? 's' : ''}
-                            </span>
+                        );
+                      }
+                    )
+                  )}
+                </div>
+
+                {/* Selected catalogs preview */}
+                {selectedCatalogs.length > 0 && (
+                  <>
+                    {/* Show unavailable catalogs that can be removed */}
+                    {(() => {
+                      const unavailableCatalogs = selectedCatalogs.filter(
+                        (id) => !allCatalogs.find((c) => c.value === id)
+                      );
+                      if (unavailableCatalogs.length === 0) return null;
+                      return (
+                        <div className="p-3 rounded-[--radius] bg-orange-50 dark:bg-orange-500/10 border border-orange-300 dark:border-orange-500/50">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-sm text-orange-700 dark:text-orange-300">
+                              {unavailableCatalogs.length} unavailable catalog
+                              {unavailableCatalogs.length !== 1 ? 's' : ''}{' '}
+                              found
+                            </p>
+                            <Button
+                              type="button"
+                              size="sm"
+                              intent="warning"
+                              onClick={() =>
+                                setSelectedCatalogs((prev) =>
+                                  prev.filter((id) =>
+                                    allCatalogs.find((c) => c.value === id)
+                                  )
+                                )
+                              }
+                            >
+                              Remove All
+                            </Button>
                           </div>
                         </div>
-                        {/* Catalogs in this addon - shown only when expanded */}
-                        {isExpanded &&
-                          catalogs.map((catalog) => {
-                            const isSelected = selectedCatalogs.includes(
-                              catalog.value
-                            );
-                            return (
-                              <div
-                                key={catalog.value}
-                                onClick={() => toggleCatalog(catalog.value)}
-                                className={`flex items-center gap-3 px-3 py-2 cursor-pointer transition-colors ${
-                                  isSelected
-                                    ? 'bg-[var(--brand-subtle)] hover:bg-[var(--brand-subtle)]'
-                                    : 'hover:bg-[var(--subtle-highlight)]'
-                                } ${catalog.isDisabled ? 'opacity-60' : ''}`}
-                              >
-                                <div
-                                  className={`w-4 h-4 rounded border-2 flex items-center justify-center flex-shrink-0 transition-colors ${
-                                    isSelected
-                                      ? 'bg-[var(--brand)] border-[var(--brand)]'
-                                      : 'border-[var(--muted)]'
-                                  }`}
-                                >
-                                  {isSelected && (
-                                    <svg
-                                      className="w-3 h-3 text-white"
-                                      fill="none"
-                                      viewBox="0 0 24 24"
-                                      stroke="currentColor"
-                                      strokeWidth={3}
-                                    >
-                                      <path
-                                        strokeLinecap="round"
-                                        strokeLinejoin="round"
-                                        d="M5 13l4 4L19 7"
-                                      />
-                                    </svg>
-                                  )}
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                  <span
-                                    className={`text-sm font-medium truncate block ${catalog.isDisabled ? 'text-[var(--muted-foreground)]' : ''}`}
-                                  >
-                                    {catalog.name}
-                                  </span>
-                                </div>
-                                <div className="flex items-center gap-1.5 flex-shrink-0">
-                                  {catalog.isDisabled && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-orange-800/20 border border-orange-500/50 text-orange-300">
-                                      Disabled
-                                    </span>
-                                  )}
-                                  <span className="text-xs px-2 py-0.5 rounded-full text-[var(--muted-foreground)] bg-brand-800/20 border border-brand-500/50">
-                                    {capitalise(catalog.catalogType)}
-                                  </span>
-                                </div>
-                              </div>
-                            );
-                          })}
-                      </div>
-                    );
-                  }
-                )
-              )}
-            </div>
-
-            {/* Selected catalogs preview */}
-            {selectedCatalogs.length > 0 && (
-              <>
-                {/* Show unavailable catalogs that can be removed */}
-                {(() => {
-                  const unavailableCatalogs = selectedCatalogs.filter(
-                    (id) => !allCatalogs.find((c) => c.value === id)
-                  );
-                  if (unavailableCatalogs.length === 0) return null;
-                  return (
-                    <div className="p-3 rounded-[--radius] bg-orange-50 dark:bg-orange-500/10 border border-orange-300 dark:border-orange-500/50">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-sm text-orange-700 dark:text-orange-300">
-                          {unavailableCatalogs.length} unavailable catalog
-                          {unavailableCatalogs.length !== 1 ? 's' : ''} found
-                        </p>
-                        <Button
-                          type="button"
-                          size="sm"
-                          intent="warning"
-                          onClick={() =>
-                            setSelectedCatalogs((prev) =>
-                              prev.filter((id) =>
-                                allCatalogs.find((c) => c.value === id)
-                              )
-                            )
-                          }
-                        >
-                          Remove All
-                        </Button>
-                      </div>
-                    </div>
-                  );
-                })()}
-                <div className="text-xs text-[--muted]">
-                  Selected ({selectedCatalogs.length}/{maxMergedCatalogSources}
-                  ):{' '}
-                  {selectedCatalogs
-                    .filter((id) => allCatalogs.find((c) => c.value === id))
-                    .slice(0, 3)
-                    .map((id) => {
-                      const cat = allCatalogs.find((c) => c.value === id);
-                      return cat?.name || id;
-                    })
-                    .join(', ')}
-                  {selectedCatalogs.filter((id) =>
-                    allCatalogs.find((c) => c.value === id)
-                  ).length > 3 &&
-                    ` +${
-                      selectedCatalogs.filter((id) =>
+                      );
+                    })()}
+                    <div className="text-xs text-[--muted]">
+                      Selected ({selectedCatalogs.length}/
+                      {maxMergedCatalogSources}
+                      ):{' '}
+                      {selectedCatalogs
+                        .filter((id) => allCatalogs.find((c) => c.value === id))
+                        .slice(0, 3)
+                        .map((id) => {
+                          const cat = allCatalogs.find((c) => c.value === id);
+                          return cat?.name || id;
+                        })
+                        .join(', ')}
+                      {selectedCatalogs.filter((id) =>
                         allCatalogs.find((c) => c.value === id)
-                      ).length - 3
-                    } more`}
-                </div>
-              </>
-            )}
-          </div>
+                      ).length > 3 &&
+                        ` +${
+                          selectedCatalogs.filter((id) =>
+                            allCatalogs.find((c) => c.value === id)
+                          ).length - 3
+                        } more`}
+                    </div>
+                  </>
+                )}
+              </div>
 
-          <Combobox
-            multiple
-            label="Deduplication Methods"
-            help="Methods to remove duplicate items (applied in order). Leave empty to keep all items."
-            options={[
-              { value: 'id', label: 'By ID - Remove items with same ID' },
-              {
-                value: 'title',
-                label: 'By Title - Remove items with same title',
-              },
-            ]}
-            value={dedupeMethods}
-            onValueChange={(v) => setDedupeMethods(v as ('id' | 'title')[])}
-            placeholder="None - Keep all items"
-            emptyMessage="No deduplication methods available"
-          />
+              <Combobox
+                multiple
+                label="Deduplication Methods"
+                help="Methods to remove duplicate items (applied in order). Leave empty to keep all items."
+                options={[
+                  { value: 'id', label: 'By ID - Remove items with same ID' },
+                  {
+                    value: 'title',
+                    label: 'By Title - Remove items with same title',
+                  },
+                ]}
+                value={dedupeMethods}
+                onValueChange={(v) => setDedupeMethods(v as ('id' | 'title')[])}
+                placeholder="None - Keep all items"
+                emptyMessage="No deduplication methods available"
+              />
 
-          <Select
-            label="Merge Method"
-            help="How to combine results from the source catalogs."
-            options={[
-              {
-                value: 'sequential',
-                label: 'Sequential',
-              },
-              {
-                value: 'interleave',
-                label: 'Interleave',
-              },
-              {
-                value: 'imdbRating',
-                label: 'IMDb Rating',
-              },
-              {
-                value: 'releaseDateDesc',
-                label: 'Release Date (Newest)',
-              },
-              {
-                value: 'releaseDateAsc',
-                label: 'Release Date (Oldest)',
-              },
-            ]}
-            value={mergeMethod ?? 'sequential'}
-            onValueChange={(v) =>
-              setMergeMethod(v as MergedCatalog['mergeMethod'])
-            }
-          />
+              <Select
+                label="Merge Method"
+                help="How to combine results from the source catalogs."
+                options={[
+                  {
+                    value: 'sequential',
+                    label: 'Sequential',
+                  },
+                  {
+                    value: 'interleave',
+                    label: 'Interleave',
+                  },
+                  {
+                    value: 'imdbRating',
+                    label: 'IMDb Rating',
+                  },
+                  {
+                    value: 'releaseDateDesc',
+                    label: 'Release Date (Newest)',
+                  },
+                  {
+                    value: 'releaseDateAsc',
+                    label: 'Release Date (Oldest)',
+                  },
+                ]}
+                value={mergeMethod ?? 'sequential'}
+                onValueChange={(v) =>
+                  setMergeMethod(v as MergedCatalog['mergeMethod'])
+                }
+              />
 
-          {(mergeMethod === 'imdbRating' ||
-            mergeMethod === 'releaseDateDesc' ||
-            mergeMethod === 'releaseDateAsc') && (
-            <Alert
-              intent="alert"
-              description="Sorting is applied per page only. Items are sorted within each page of results, not globally across all pages. A lower-rated item from page 1 may still appear before a higher-rated item from page 2."
-            />
+              {(mergeMethod === 'imdbRating' ||
+                mergeMethod === 'releaseDateDesc' ||
+                mergeMethod === 'releaseDateAsc') && (
+                <Alert
+                  intent="alert"
+                  description="Sorting is applied per page only. Items are sorted within each page of results, not globally across all pages. A lower-rated item from page 1 may still appear before a higher-rated item from page 2."
+                />
+              )}
+            </>
           )}
 
           <Button className="w-full" type="submit">
-            {editingMergedCatalog ? 'Save Changes' : 'Create Merged Catalog'}
+            {editingMergedCatalog
+              ? 'Save Changes'
+              : collections
+                ? 'Create collection'
+                : 'Create Merged Catalog'}
           </Button>
         </form>
       </Modal>
