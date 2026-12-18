@@ -1,11 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { createResponse } from '../../utils/responses.js';
-import {
-  APIError,
-  constants,
-  createLogger,
-  UserRepository,
-} from '@aiolivetv/core';
+import { APIError, constants, createLogger, getDb } from '@aiolivetv/core';
 const router: Router = Router();
 const logger = createLogger('server');
 
@@ -24,12 +19,16 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
   setHealthCacheHeaders(res);
 
   try {
-    await UserRepository.getUserCount();
+    await getDb().ping();
     res.status(200).json(createResponse({ success: true, detail: 'OK' }));
-  } catch (error: any) {
-    logger.error(`Health check failed: ${error.message}`);
+  } catch {
+    logger.warn('Database health check failed');
     next(
-      new APIError(constants.ErrorCode.INTERNAL_SERVER_ERROR, error.message)
+      new APIError(
+        constants.ErrorCode.DATABASE_ERROR,
+        503,
+        'Database unavailable'
+      )
     );
   }
 });

@@ -1,5 +1,11 @@
 import pLimit from 'p-limit';
 import {
+  combineChannelSchedules,
+  mapWithEpgConcurrency,
+} from '../builtins/live-tv/epg.js';
+import { addonProvidesNativeEpg } from './epgProvider.js';
+import { ChannelNotFoundError } from '../utils/constants.js';
+import {
   createLogger,
   constants,
   Env,
@@ -30,7 +36,10 @@ import {
 import { PresetManager } from '../presets/index.js';
 import { FeatureControl } from '../utils/feature.js';
 import { StreamContext } from '../streams/index.js';
-import { enrichStreamsWithProbe } from '../streams/stream-probe.js';
+import {
+  enrichStreamsWithProbe,
+  enrichStreamsWithHealth,
+} from '../streams/stream-probe.js';
 import { applyLiveStreamWebHints } from '../streams/web-readiness.js';
 import {
   attachLiveMetadataToStreams,
@@ -366,6 +375,11 @@ export async function processStreams(
   }
 
   const sortStart = Date.now();
+  if (isLiveChannelType(type))
+    processedStreams = await enrichStreamsWithHealth(
+      processedStreams,
+      ctx.userData
+    );
   let finalStreams = await ctx.sorter.sort(processedStreams, context);
   sortMs = Date.now() - sortStart;
 
@@ -545,8 +559,16 @@ async function loadCanonicalChannelCandidate(
         metaType,
         candidate.metaId
       );
+      if (
+        channelMapping?.epgSource &&
+        channelMapping.epgMode &&
+        channelMapping.epgMode !== 'strict'
+      ) {
+        meta.videos = await loadConfiguredSchedules(ctx, channelMapping);
+      }
       const useSchedule =
         !channelMapping?.epgSource ||
+        (channelMapping.epgMode && channelMapping.epgMode !== 'strict') ||
         candidate.instanceId === channelMapping.epgSource.addonId;
       const group = getEffectiveChannelGroup(
         ctx.userData,
@@ -582,6 +604,37 @@ async function loadCanonicalChannelCandidate(
   return mapped ?? { id: channelId, name: channelId };
 }
 
+async function loadConfiguredSchedules(
+  ctx: AIOStreamsContext,
+  mapping: NonNullable<ReturnType<typeof getChannelMapping>>
+): Promise<NonNullable<ParsedMeta['videos']>> {
+  const sources = mapping.epgSource
+    ? [mapping.epgSource, ...(mapping.epgFallbackSources ?? [])]
+    : [];
+  const schedules = await mapWithEpgConcurrency(
+    sources,
+    async (source) => {
+      const addon = ctx.addons.find(
+        (item) => item.instanceId === source.addonId
+      );
+      const manifest = ctx.manifests[source.addonId];
+      if (
+        !addon ||
+        !manifest ||
+        !addonProvidesNativeEpg(manifest, addon.resources)
+      )
+        return [];
+      const type = resolveAddonMetaType(ctx, source.addonId, constants.TV_TYPE);
+      if (!type) return [];
+      return (
+        (await new Wrapper(addon).getMeta(type, source.channelId)).videos ?? []
+      );
+    },
+    [] as NonNullable<ParsedMeta['videos']>
+  );
+  return combineChannelSchedules(schedules, mapping.epgMode);
+}
+
 async function resolveStreamChannelIdForAddon(
   ctx: AIOStreamsContext,
   channelId: string,
@@ -600,9 +653,7 @@ async function resolveStreamChannelIdForAddon(
   const acceptsChannelId =
     !rejectedIds.has(channelId) &&
     (!streamResource?.idPrefixes?.length ||
-      streamResource.idPrefixes.some((prefix) =>
-        channelId.startsWith(prefix)
-      ));
+      streamResource.idPrefixes.some((prefix) => channelId.startsWith(prefix)));
   if (
     acceptsChannelId &&
     (streamResource?.idPrefixes?.length ||
@@ -1136,12 +1187,17 @@ export async function getMeta(
         }));
 
   if (candidates.length === 0) {
-    logger.warn({ type, id }, 'no supported addon found for meta request');
-    if (!isLiveChannel) return { success: false, data: null, errors: [] };
+    logger.debug(
+      { type, reason: 'unsupported_id' },
+      'no supported addon found for meta request'
+    );
+    if (!channelMapping?.name?.trim())
+      return { success: false, data: null, errors: [] };
   }
 
   const errors: Array<{ title: string; description: string }> = [];
 
+  let failures = 0;
   for (const candidate of candidates) {
     logger.debug(
       {
@@ -1163,6 +1219,16 @@ export async function getMeta(
       if (isLiveChannel) {
         meta.id = channelId;
         if (
+          channelMapping?.epgSource &&
+          channelMapping.epgMode &&
+          channelMapping.epgMode !== 'strict'
+        ) {
+          meta.videos = await loadConfiguredSchedules(ctx, channelMapping);
+          meta.behaviorHints = {
+            ...meta.behaviorHints,
+            hasScheduledVideos: meta.videos.length > 0,
+          };
+        } else if (
           channelMapping?.epgSource &&
           candidate.instanceId !== channelMapping.epgSource.addonId
         ) {
@@ -1216,6 +1282,8 @@ export async function getMeta(
       }
       return { success: true, data: meta, errors: [] };
     } catch (error) {
+      if (error instanceof ChannelNotFoundError) continue;
+      failures++;
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       logger.warn(
@@ -1251,10 +1319,14 @@ export async function getMeta(
     };
   }
 
-  logger.error(
-    { candidates: candidates.length, type, id },
-    'all candidate addons failed for meta request'
-  );
+  if (failures > 0) {
+    logger.error(
+      { candidates: candidates.length, failures, type, id },
+      'meta unavailable after addon failures'
+    );
+  } else {
+    logger.debug({ type, reason: 'channel_not_found' }, 'channel unavailable');
+  }
   return { success: false, data: null, errors };
 }
 

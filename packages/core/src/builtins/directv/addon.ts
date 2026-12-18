@@ -5,7 +5,7 @@ import {
   normalizeChannelName,
   sanitizeChannelDisplayName,
 } from '../../utils/channelName.js';
-import { TV_TYPE } from '../../utils/constants.js';
+import { TV_TYPE, ChannelNotFoundError } from '../../utils/constants.js';
 import { Cache, decodeHtmlEntities, makeRequest } from '../../utils/index.js';
 import {
   applyEpgTimeShift,
@@ -710,7 +710,7 @@ export class DirectvAddon {
     const channel = (await loadChannels(this.config)).find((item) =>
       sameId(item.id, channelId)
     );
-    if (!channel) throw new Error(`Channel not found: ${channelId}`);
+    if (!channel) throw new ChannelNotFoundError();
 
     const guideDate = resolveGuideDate();
     const programmes = await loadProgrammesForUtcDay(

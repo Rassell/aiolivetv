@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ChannelInfo } from '@/lib/api';
 import {
   asChannelsResponse,
+  channelDiagnosticReport,
   buildVisibleChannelMappings,
   unlinkChannelStream,
   clearAutomaticChannelMappings,
@@ -580,6 +581,36 @@ describe('refresh summaries and bulk filters', () => {
     expect(changes.removed.map((item) => item.id)).toEqual(['b']);
     expect(changes.changed.map((item) => item.id)).toEqual(['a']);
     expect(changes.incomplete).toBe(false);
+  });
+
+  it('only exports safe source diagnostics, not credentials, identifiers or raw error details', () => {
+    const report = channelDiagnosticReport({
+      ...before,
+      scan: {
+        durationMs: 15,
+        budgetMs: null,
+        truncated: false,
+        version: '1.9.2',
+        inventoryId: 'private',
+      },
+      sources: [
+        {
+          ...source,
+          name: 'private',
+          instanceId: 'private',
+          presetId: 'private',
+          error: 'https://user:private@test/',
+          skippedCatalogs: ['private'],
+          issue: 'credentials',
+          ok: false,
+        },
+      ],
+    });
+    expect(report).not.toContain('private');
+    expect(JSON.parse(report)).toMatchObject({
+      version: '1.9.2',
+      sources: [{ source: 1, ok: false, issue: 'credentials', skipped: 1 }],
+    });
   });
 
   it.each([

@@ -154,6 +154,27 @@ and alternative confidence matched the current scorer exactly.
 
 ### Reproduce
 
+Build core first (`pnpm -F core build`). The route benchmark now compares
+the current scorer with and without preparation. `BENCH_HISTORICAL=1`
+selects the older reference rules, which can differ from today's results.
+
+For the 1.9.2 reliability checks, run these separately from the scorer:
+
+```powershell
+$env:BENCH_KDF = '12'
+pnpm exec tsx scripts/benchmark-channel-matching-route.ts
+Remove-Item Env:BENCH_KDF
+$env:BENCH_SOURCES = '1'
+pnpm exec tsx scripts/benchmark-channel-matching-route.ts
+Remove-Item Env:BENCH_SOURCES
+```
+
+The source run serves synthetic M3U and gzipped XMLTV on loopback and uses
+temporary SQLite storage. It reads all pages for 100 to 50,000 channels
+with and without EPG, checks concurrent first-page requests share downloads,
+and checks warm reads make no requests. Times exclude matching and browser
+rendering. RSS includes previous cases in the same process.
+
 ```powershell
 pnpm exec tsx scripts/benchmark-channel-matching-route.ts
 ```

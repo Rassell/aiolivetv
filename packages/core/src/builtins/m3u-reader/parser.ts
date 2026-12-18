@@ -1,4 +1,5 @@
 import { decodeHtmlEntities } from '../../utils/text.js';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import {
   normalizeChannelGroup,
   readChannelNumber,
@@ -20,10 +21,7 @@ export interface M3uEntry {
 /** Only playlist-level headers advertise guides; stream attributes do not. */
 export function parseM3uEpgUrls(playlist: string): string[] {
   const urls = new Set<string>();
-  const header = playlist
-    .replace(/^\uFEFF/, '')
-    .split(/\r?\n/)
-    .find((line) => /^#EXTM3U(?:\s|$)/i.test(line.trim()));
+  const header = playlist.match(/^[^\S\r\n]*#EXTM3U(?=\s|$)[^\r\n]*/im)?.[0];
   if (!header) return [];
   for (const match of header.matchAll(
     /(?:^|\s)(?:x-tvg-url|url-tvg|tvg-url)\s*=\s*("[^"]*"|'[^']*'|[^\s]+)/gi
@@ -60,13 +58,34 @@ function splitExtinf(line: string): [string, string] {
 }
 
 export function parseM3u(playlist: string): M3uEntry[] {
-  const lines = playlist.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const parser = parseBatches(playlist);
+  let batch = parser.next();
+  while (!batch.done) batch = parser.next();
+  return batch.value;
+}
+
+export async function parseM3uAsync(playlist: string): Promise<M3uEntry[]> {
+  const parser = parseBatches(playlist);
+  let batch = parser.next();
+  while (!batch.done) {
+    await yieldToRequests();
+    batch = parser.next();
+  }
+  return batch.value;
+}
+
+function* parseBatches(playlist: string): Generator<void, M3uEntry[]> {
   const entries: M3uEntry[] = [];
   let metadata: Record<string, string> | undefined;
   let displayName = '';
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  let offset = 0;
+  let lines = 0;
+  while (offset < playlist.length) {
+    if (++lines % 2048 === 0) yield;
+    const end = playlist.indexOf('\n', offset);
+    const line = playlist.slice(offset, end < 0 ? undefined : end).trim();
+    offset = end < 0 ? playlist.length : end + 1;
     if (line.startsWith('#EXTINF:')) {
       const [attributes, name] = splitExtinf(line);
       metadata = {};

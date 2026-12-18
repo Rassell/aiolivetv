@@ -48,14 +48,36 @@ EPG-backed channels are preferred as the canonical id when a guide is present. W
 - Configure stream ordering on **Sorting**. Channels manages which streams are bound, not their playback priority.
 - Filter channels by group, country or language, select the results, and enable or disable them together. These actions affect the selected channels, not future imports.
 - Choose an **EPG guide** in **Edit Channel** to use a specific guide channel, even when its id differs from the canonical channel id. This only changes the schedule; stream bindings and priority stay intact. Clear the selection to restore automatic selection. An unavailable selected guide leaves the schedule empty until it recovers or you change the choice.
+- Choose a **guide policy** for channels with a selected guide: **Strict** (default) never uses another source, **Fallback** uses the next configured guide only when the selected one returns no programmes, and **Merge** fills only the time slots the selected guide leaves empty. Add up to three backup guides. Overlapping programmes from backups are ignored, so the selected guide always wins. See [Guide policies](#guide-policies).
+- Check the **match reasons** in the mapping dialog. Automatic and suggested mappings list why they scored (matching channel id, normalized name, alias, same country, language, category or logo). Different countries block merging entirely.
 
 Rejected streams are remembered so the next auto-match pass does not reattach them.
+
+## Guide policies
+
+A channel keeps one **selected guide** and an ordered list of backup guides:
+
+| Policy | Behaviour |
+| --- | --- |
+| **Strict** | Only the selected guide is used. Missing programmes stay missing. |
+| **Fallback** | Uses the selected guide, or the first backup with programmes when it returns none. |
+| **Merge** | Shows every programme from the selected guide and adds backup programmes that do not overlap an existing one. |
+
+Only channels that opt in use backup guides; the rest of the configuration keeps the current behaviour. Merged schedules never clip or replace a preferred programme, and programme ids are rebuilt from the canonical channel and the programme start time. Policy changes stay in the draft until **Save**.
+
+## Channel collections
+
+The existing **Merged Catalogs** dialog also creates **channel collections**. In **Addons → Merged Catalogs**, select **Channels** and pick the channels you want; the collection keeps your selection order. With EPG, a collection is a curated slice of the guide; without EPG it is a curated slice of the merged channels.
+
+Collections are exposed as normal Live TV catalogs (`type: tv`) with the same `skip` support, so Stremio shows them next to the main catalog. Disabling a channel removes it from every collection. Collections do not duplicate channels, bindings or settings — they only reference canonical channel ids.
 
 ## Stream ordering
 
 **Sorting** applies one shared order to streams from every channel, with or without EPG. Add, remove, reverse or reorder criteria using the existing AIOStreams editor. Criteria are evaluated from top to bottom; equal results keep their source order. Addon pin positions still take precedence.
 
-Supported criteria are addon priority, resolution, language, codec (Encode), visual tags, audio tags, audio channels and bitrate. Preferred values are configured on the same page, in selection order. **Reorder Addons** edits the existing preset order used by the Addon criterion. Manual URLs follow configured addons when that criterion prefers higher priority.
+Supported criteria are **stream health** (opt-in), addon priority, resolution, language, codec (Encode), visual tags, audio tags, audio channels and bitrate. Preferred values are configured on the same page, in selection order. **Reorder Addons** edits the existing preset order used by the Addon criterion. Manual URLs follow configured addons when that criterion prefers higher priority.
+
+**Stream health** is off unless you add the criterion. When enabled, opening a channel checks at most two HLS manifests per stream request (never media segments), with four concurrent checks, a 4-second timeout and a 15-minute cache; verdicts are trusted for one minute. Reachable manifests sort above unknown streams, and unavailable ones sort last. Unknown streams remain playable: this is a hint for ordering, not a guarantee that the player can decode the stream. Health results are not stored in the saved configuration.
 
 New configurations prefer addon priority, then resolution. Existing configurations keep their supported global criteria; VOD criteria and cached/uncached overrides are ignored for Live TV. Editing the criteria writes the single global sort order. Sorting changes remain in the same `UserData` draft until **Save**.
 

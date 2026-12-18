@@ -110,4 +110,38 @@ describe('Live TV stream sorting', () => {
       ).map((item) => item.id)
     ).toEqual(['top', 'hd', 'bottom']);
   });
+
+  it('orders cached stream health and expires stale verdicts', async () => {
+    const data = config([{ key: 'health', direction: 'desc' }]);
+    const withHealth = (
+      id: string,
+      healthStatus: string,
+      healthExpiresAt: number
+    ) =>
+      ({
+        ...stream(id, 'first'),
+        live: { healthStatus, healthExpiresAt },
+      }) as unknown as ParsedStream;
+    const streams = [
+      withHealth('down', 'unavailable', Date.now() + 60_000),
+      withHealth('stale', 'manifest-ok', Date.now() - 1),
+      withHealth('unknown', 'unknown', Date.now() + 60_000),
+      withHealth('up', 'manifest-ok', Date.now() + 60_000),
+    ];
+    expect(
+      (
+        await new StreamSorter(data).sort(streams, {
+          type: 'tv',
+        } as StreamContext)
+      ).map((item) => item.id)
+    ).toEqual(['up', 'stale', 'unknown', 'down']);
+    data.sortCriteria.global[0].direction = 'asc';
+    expect(
+      (
+        await new StreamSorter(data).sort(streams, {
+          type: 'tv',
+        } as StreamContext)
+      ).map((item) => item.id)
+    ).toEqual(['down', 'stale', 'unknown', 'up']);
+  });
 });

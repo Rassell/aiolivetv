@@ -40,7 +40,10 @@ vi.mock('@aiolivetv/core', () => {
       bootstrap: { baseUrl: 'https://app.test', allowPrivateUrls: false },
       http: { defaultUserAgent: 'Test' },
     },
-    UserRepository: { getUser: vi.fn(async () => ({ uuid: 'user' })) },
+    UserRepository: {
+      getUser: vi.fn(async () => ({ uuid: 'user' })),
+      verifySegmentUser: vi.fn(),
+    },
     assertExportEnabled: vi.fn(),
     assertExportProxyAllowed: vi.fn(),
     assertSafeOutboundUrl: vi.fn(async () => undefined),
@@ -50,6 +53,7 @@ vi.mock('@aiolivetv/core', () => {
     isRedirectStatus: (status: number) =>
       [301, 302, 303, 307, 308].includes(status),
     MAX_SSRF_REDIRECTS: 5,
+    publicHttpAgent: {},
     resolveExportToken: vi.fn(async () => ({
       uuid: 'user',
       password: 'password',

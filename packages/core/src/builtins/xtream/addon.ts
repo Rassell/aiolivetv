@@ -1,10 +1,16 @@
 import { z } from 'zod';
+import { createLogger } from '../../logging/logger.js';
 import type { StandardXtreamChannel } from '@iptv/xtream-api/standardized';
 import type { StandardXtreamFullEPGListing } from '@iptv/xtream-api/standardized';
 import type { Manifest, Meta, MetaPreview, Stream } from '../../db/index.js';
-import { TV_TYPE } from '../../utils/constants.js';
+import {
+  TV_TYPE,
+  ChannelNotFoundError,
+  APIError,
+  ErrorCode,
+} from '../../utils/constants.js';
 import { Cache, getSimpleTextHash } from '../../utils/index.js';
-import { normalizeChannelGroup } from '../../utils/channelName.js';
+import { compareChannelNames, normalizeChannelGroup } from '../../utils/channelName.js';
 import { resolveNotWebReady } from '../../streams/web-readiness.js';
 import {
   applyEpgTimeShift,
@@ -39,7 +45,9 @@ import { XtreamConfigSchema } from './config.js';
 
 const CHANNELS_CACHE_TTL = 300;
 const EPG_CACHE_TTL = 300;
-const pendingChannels = new Map<string, Promise<StandardXtreamChannel[]>>();
+type ChannelList = Awaited<ReturnType<typeof loadXtreamChannels>>;
+const pendingChannels = new Map<string, Promise<ChannelList>>();
+const logger = createLogger('xtream');
 
 const channelsCache = Cache.getInstance<string, StandardXtreamChannel[]>(
   'xtream-channels'
@@ -88,11 +96,11 @@ async function resolveCategoryIds(
     let categories: Array<{ id: string; name: string }>;
     try {
       categories = await fetchCategories(config);
-    } catch (err) {
-      throw new Error(
-        `Failed to list Xtream live categories while resolving category name regex: ${
-          err instanceof Error ? err.message : String(err)
-        }`
+    } catch {
+      throw new APIError(
+        ErrorCode.INTERNAL_SERVER_ERROR,
+        502,
+        'Failed to list Xtream live categories while resolving category name regex'
       );
     }
     for (const category of categories) {
@@ -104,19 +112,27 @@ async function resolveCategoryIds(
 
 async function loadChannels(
   config: z.infer<typeof XtreamConfigSchema>
-): Promise<StandardXtreamChannel[]> {
+): Promise<ChannelList> {
   const cacheKey = channelsCacheKey(config);
   const cached = await channelsCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) return { channels: cached, failedCategories: 0 };
   const pending = pendingChannels.get(cacheKey);
   if (pending) return pending;
   const request = (async () => {
-    const client = createXtreamClient(config);
-    const channels = sortedChannels(
-      await loadXtreamChannels(client, await resolveCategoryIds(config))
+    const result = await loadXtreamChannels(
+      config,
+      await resolveCategoryIds(config)
     );
-    await channelsCache.set(cacheKey, channels, CHANNELS_CACHE_TTL);
-    return channels;
+    const channels = sortedChannels(result.channels);
+    if (result.failedCategories) {
+      logger.warn(
+        { failedCategories: result.failedCategories },
+        'partial Xtream channel list'
+      );
+    } else {
+      await channelsCache.set(cacheKey, channels, CHANNELS_CACHE_TTL);
+    }
+    return { ...result, channels };
   })();
   pendingChannels.set(cacheKey, request);
   try {
@@ -135,7 +151,13 @@ async function fetchCategories(
 
   const client = createXtreamClient(config);
   const raw = await client.getChannelCategories();
-  const categories = (Array.isArray(raw) ? raw : []).flatMap((item) => {
+  if (!Array.isArray(raw))
+    throw new APIError(
+      ErrorCode.INTERNAL_SERVER_ERROR,
+      502,
+      'Xtream: invalid categories'
+    );
+  const categories = raw.flatMap((item) => {
     if (!item || typeof item !== 'object') return [];
     const id =
       'id' in item && item.id !== undefined && item.id !== null
@@ -172,10 +194,19 @@ function channelGroup(
 }
 
 function findChannel(
-  channels: StandardXtreamChannel[],
+  { channels, failedCategories }: ChannelList,
   streamId: string
-): StandardXtreamChannel | undefined {
-  return channels.find((channel) => channel.id === streamId);
+): StandardXtreamChannel {
+  const channel = channels.find((channel) => channel.id === streamId);
+  if (channel) return channel;
+  if (failedCategories) {
+    throw new APIError(
+      ErrorCode.INTERNAL_SERVER_ERROR,
+      502,
+      'Xtream: incomplete channel list'
+    );
+  }
+  throw new ChannelNotFoundError();
 }
 
 function channelTvgId(channel: StandardXtreamChannel): string {
@@ -186,7 +217,7 @@ function sortedChannels(
   channels: StandardXtreamChannel[]
 ): StandardXtreamChannel[] {
   return [...channels].sort((a, b) =>
-    a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    compareChannelNames(a.name, b.name)
   );
 }
 
@@ -282,7 +313,7 @@ export class XtreamAddon {
     let groups: Array<string | undefined> = [];
     let epg = false;
     try {
-      const [channels, categoryNames] = await Promise.all([
+      const [{ channels }, categoryNames] = await Promise.all([
         loadChannels(this.config),
         loadCategoryNames(this.config),
       ]);
@@ -340,10 +371,11 @@ export class XtreamAddon {
   async getCatalog(
     skip = 0,
     genre?: string,
-    limit = LIVE_TV_CATALOG_PAGE_SIZE
+    limit = LIVE_TV_CATALOG_PAGE_SIZE,
+    list = loadChannels(this.config)
   ): Promise<MetaPreview[]> {
-    const [channels, categoryNames] = await Promise.all([
-      loadChannels(this.config),
+    const [{ channels }, categoryNames] = await Promise.all([
+      list,
       loadCategoryNames(this.config),
     ]);
     return channels
@@ -372,11 +404,12 @@ export class XtreamAddon {
   async getCatalogGuide(
     skip = 0,
     date?: string,
-    genre?: string
+    genre?: string,
+    list = loadChannels(this.config)
   ): Promise<Meta[]> {
     const guideDate = resolveGuideDate(date);
-    const [channels, categoryNames] = await Promise.all([
-      loadChannels(this.config),
+    const [{ channels }, categoryNames] = await Promise.all([
+      list,
       loadCategoryNames(this.config),
     ]);
     const page = channels
@@ -414,12 +447,17 @@ export class XtreamAddon {
     genre?: string,
     limit?: number
   ): Promise<CatalogHandlerResponse> {
-    return buildEpgCatalogResponse(
-      (pageSkip) => this.getCatalog(pageSkip, genre, limit),
-      (pageSkip, guideDate) => this.getCatalogGuide(pageSkip, guideDate, genre),
+    const list = loadChannels(this.config);
+    const response = await buildEpgCatalogResponse(
+      (pageSkip) => this.getCatalog(pageSkip, genre, limit, list),
+      (pageSkip, guideDate) =>
+        this.getCatalogGuide(pageSkip, guideDate, genre, list),
       skip,
       date
     );
+    return (await list).failedCategories
+      ? { ...response, cacheMaxAge: 0, staleRevalidate: 0, staleError: 0 }
+      : response;
   }
 
   async getMeta(id: string): Promise<Meta> {
@@ -429,7 +467,6 @@ export class XtreamAddon {
       loadCategoryNames(this.config),
     ]);
     const channel = findChannel(channels, streamId);
-    if (!channel) throw new Error(`Channel not found: ${streamId}`);
     const encodedId = encodeChannelId(channel.id);
     const guideDate = resolveGuideDate();
     const videos = await videosForGuideDay(
@@ -454,7 +491,6 @@ export class XtreamAddon {
   async getStreams(id: string): Promise<Stream[]> {
     const streamId = decodeChannelId(id);
     const channel = findChannel(await loadChannels(this.config), streamId);
-    if (!channel) throw new Error(`Channel not found: ${streamId}`);
     return [await mapStream(this.config, channel)];
   }
 }

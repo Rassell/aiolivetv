@@ -1,4 +1,5 @@
 import { parseStringPromise } from 'xml2js';
+import { compareChannelNames } from '../../utils/channelName.js';
 import type { ContentRating } from '../../db/index.js';
 import { decodeHtmlEntities } from '../../utils/text.js';
 import { toContentRatings } from '../live-tv/epg.js';
@@ -163,6 +164,7 @@ export async function parseXmltvData(xml: string): Promise<XmltvData> {
     async: true,
     chunkSize: 64 * 1024,
   });
+  if (document?.tv === undefined) throw new Error('Invalid XMLTV document');
   const channels = Array.isArray(document?.tv?.channel)
     ? document.tv.channel
     : [];
@@ -189,7 +191,7 @@ export async function parseXmltvData(xml: string): Promise<XmltvData> {
       Boolean(channel)
     )
     .sort((a: XmltvChannel, b: XmltvChannel) =>
-      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      compareChannelNames(a.name, b.name)
     );
 
   const programs = (

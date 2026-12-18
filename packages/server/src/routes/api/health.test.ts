@@ -2,17 +2,17 @@ import express from 'express';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import healthApi from './health.js';
 import { errorMiddleware } from '../../middlewares/errors.js';
-import { UserRepository } from '@aiolivetv/core';
+const probe = vi.hoisted(() => vi.fn());
 
 vi.mock('@aiolivetv/core', () => {
   class APIError extends Error {
     code: string;
     statusCode: number;
 
-    constructor(code: string, message = 'Internal Server Error') {
+    constructor(code: string, status = 500, message = 'Internal Server Error') {
       super(message);
       this.code = code;
-      this.statusCode = 500;
+      this.statusCode = status;
     }
   }
 
@@ -20,20 +20,19 @@ vi.mock('@aiolivetv/core', () => {
     APIError,
     constants: {
       ErrorCode: {
+        DATABASE_ERROR: 'DATABASE_ERROR',
         INTERNAL_SERVER_ERROR: 'INTERNAL_SERVER_ERROR',
         BAD_REQUEST: 'BAD_REQUEST',
         RATE_LIMIT_EXCEEDED: 'RATE_LIMIT_EXCEEDED',
       },
     },
     createLogger: () => ({
-      error: vi.fn(),
+      warn: vi.fn(),
     }),
     StremioTransformer: {
       createDynamicError: vi.fn(),
     },
-    UserRepository: {
-      getUserCount: vi.fn(),
-    },
+    getDb: () => ({ ping: probe }),
   };
 });
 
@@ -74,11 +73,11 @@ async function requestHealth(app: express.Express) {
 
 describe('health API cache headers', () => {
   beforeEach(() => {
-    vi.mocked(UserRepository.getUserCount).mockReset();
+    probe.mockReset();
   });
 
   it('disables cache on successful health checks', async () => {
-    vi.mocked(UserRepository.getUserCount).mockResolvedValue(1);
+    probe.mockResolvedValue({ value: 1 });
 
     const response = await requestHealth(createTestApp());
 
@@ -91,18 +90,16 @@ describe('health API cache headers', () => {
   });
 
   it('keeps cache disabled when the database check fails', async () => {
-    vi.mocked(UserRepository.getUserCount).mockRejectedValue(
-      new Error('database unavailable')
-    );
+    probe.mockRejectedValue(new Error('sensitive connection details'));
 
     const response = await requestHealth(createTestApp());
 
-    expect(response.status).toBe(500);
+    expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({
       success: false,
       error: {
-        code: 'INTERNAL_SERVER_ERROR',
-        message: 'database unavailable',
+        code: 'DATABASE_ERROR',
+        message: 'Database unavailable',
       },
     });
     expectNoCacheHeaders(response.headers);

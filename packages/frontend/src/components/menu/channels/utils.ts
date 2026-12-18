@@ -1,5 +1,6 @@
 import type {
   ChannelInfo,
+  ChannelSourceDiagnostic,
   ChannelsResponse,
   RemovedChannelInfo,
 } from '@/lib/api';
@@ -7,6 +8,73 @@ import type { UserData } from '@aiolivetv/core';
 import equal from 'fast-deep-equal';
 
 type ChannelMapping = NonNullable<UserData['channelMappings']>[number];
+
+export const sourceActions: Record<
+  NonNullable<ChannelSourceDiagnostic['issue']>,
+  string
+> = {
+  url: 'Invalid URL. Check the source address in Addons.',
+  credentials:
+    'Access denied. Check your credentials and subscription in Addons.',
+  network:
+    'Network policy blocked this source. Use an address reachable from this instance.',
+  dns: 'DNS lookup failed. Check the hostname and the server’s DNS settings.',
+  tls: 'TLS verification failed. Check the provider’s certificate and hostname.',
+  timeout: 'Request timed out. Retry or choose a smaller regional list.',
+  rate_limit: 'Provider rate limit reached. Wait before retrying.',
+  format: 'Unsupported or incomplete data. Check the source format in Addons.',
+  limit: 'Scan limit reached. Select fewer groups or a smaller playlist.',
+  no_epg:
+    'No usable schedule. Check programme dates and channel IDs in your guide.',
+  unavailable: 'Source unavailable. Test again or check the provider’s status.',
+};
+
+// Construct a new report, never redact or serialize the draft or raw errors.
+export function channelDiagnosticReport(response: ChannelsResponse) {
+  const scan = response.scan;
+  const version = (value?: string) =>
+    value && /^v?\d+\.\d+\.\d+$/.test(value) ? value : undefined;
+  const count = (n?: number) => (Number.isFinite(n) ? n : undefined);
+  return JSON.stringify(
+    {
+      version: version(scan?.version),
+      node: version(scan?.runtime),
+      scanId:
+        scan?.scanId &&
+        /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(scan.scanId)
+          ? scan.scanId
+          : undefined,
+      channels: response.channels.length,
+      durationMs: count(scan?.durationMs),
+      preparationMs: count(scan?.preparationMs),
+      inventoryMs: count(scan?.inventoryMs),
+      processingMs: count(scan?.processingMs),
+      partial: !!(scan?.truncated || scan?.matchingTruncated),
+      sources: response.sources.map((s, index) => ({
+        source: index + 1,
+        stage: s.stage === 'manifest' ? 'manifest' : 'catalog',
+        issue:
+          s.issue && Object.hasOwn(sourceActions, s.issue)
+            ? s.issue
+            : s.ok
+              ? undefined
+              : 'unavailable',
+        ok: !!s.ok,
+        cached: !!s.cached,
+        truncated: !!s.truncated,
+        epg: !!s.epgProvider,
+        channels: count(s.channelCount),
+        streams: count(s.streamCount),
+        programmes: count(s.programCount),
+        skipped: s.skippedCatalogs?.length ?? 0,
+        durationMs: count(s.durationMs),
+        manifestMs: count(s.manifestMs),
+      })),
+    },
+    null,
+    2
+  );
+}
 
 export function compareChannelScans(
   previous: ChannelsResponse,
@@ -146,6 +214,12 @@ export function buildVisibleChannelMappings(
                 id: channel.id,
                 canonicalAddonId: channel.canonicalAddonId,
                 ...(channel.epgSource ? { epgSource: channel.epgSource } : {}),
+                ...(channel.epgSource && channel.epgMode
+                  ? {
+                      epgMode: channel.epgMode,
+                      epgFallbackSources: channel.epgFallbackSources,
+                    }
+                  : {}),
                 enabled: channel.enabled,
                 ...(customized
                   ? {

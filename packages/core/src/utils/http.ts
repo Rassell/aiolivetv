@@ -1,12 +1,14 @@
-﻿import {
+﻿import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns';
+import {
   Cache,
   HEADERS_FOR_IP_FORWARDING,
   INTERNAL_SECRET_HEADER,
   Env,
-  maskSensitiveInfo,
 } from './index.js';
 import { config as appConfig } from '../config/index.js';
 import {
+  Agent,
   BodyInit,
   Dispatcher,
   fetch,
@@ -14,6 +16,7 @@ import {
   HeadersInit,
   ProxyAgent,
   RequestInit,
+  Response,
 } from 'undici';
 import { socksDispatcher } from 'fetch-socks';
 import { createLogger } from '../logging/logger.js';
@@ -23,10 +26,29 @@ import {
   MAX_SSRF_REDIRECTS,
   SsrfError,
   assertSafeOutboundUrl,
+  isBlockedIpAddress,
   isRedirectStatus,
 } from './ssrf.js';
 
 const logger = createLogger('http');
+// Recheck the addresses actually handed to net.connect, including dual-stack
+// lookups. DNS may have changed since assertSafeOutboundUrl ran.
+export const publicHttpAgent = new Agent({
+  connect: {
+    lookup(host, options, callback) {
+      lookup(host, { ...options, all: true }, (error, records) => {
+        if (error) return callback(error, '', 0);
+        if (
+          !records.length ||
+          records.some(({ address }) => isBlockedIpAddress(address))
+        )
+          return callback(new SsrfError('Blocked connection address'), '', 0);
+        if (options.all) callback(null, records);
+        else callback(null, records[0].address, records[0].family);
+      });
+    },
+  },
+});
 const urlCount = Cache.getInstance<string, number>(
   'url-count',
   undefined,
@@ -41,24 +63,16 @@ export class PossibleRecursiveRequestError extends Error {
 }
 
 export function makeUrlLogSafe(url: string) {
-  // for each component of the path, if it is longer than 10 characters, mask it
-  // and replace the query params of key 'password' with '****'
-  return url
-    .replace(/(\/api\/v1\/json\/)[^/?]+(?=\/[^/?]+\.php\b)/i, '$1****')
-    .split('/')
-    .map((component) => {
-      if (component.length > 10 && !component.includes('.')) {
-        return maskSensitiveInfo(component);
-      }
-      return component;
-    })
-    .join('/')
-    .replace(/(?<![^?&])(password=[^&]+)/g, 'password=****')
-    .replace(/(?<![^?&])(apikey=[^&]+)/gi, 'apikey=****');
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '[invalid URL]';
+  }
 }
 
 export interface RequestOptions {
   timeout: number;
+  signal?: AbortSignal;
   method?: string;
   forwardIp?: string;
   ignoreRecursion?: boolean;
@@ -71,6 +85,11 @@ export interface RequestOptions {
 }
 
 export async function makeRequest(url: string, options: RequestOptions) {
+  const signals = [AbortSignal.timeout(options.timeout)];
+  if (options.signal) signals.push(options.signal);
+  if (options.rawOptions?.signal) signals.push(options.rawOptions.signal);
+  const signal = AbortSignal.any(signals);
+  signal.throwIfAborted();
   const urlObj = new URL(url);
 
   if (
@@ -98,7 +117,7 @@ export async function makeRequest(url: string, options: RequestOptions) {
   }
 
   const { useProxy, proxyIndex } = shouldProxy(urlObj);
-  const headers = new Headers(options.headers);
+  let headers = new Headers(options.headers);
   if (options.forwardIp) {
     for (const header of HEADERS_FOR_IP_FORWARDING) {
       headers.set(header, options.forwardIp);
@@ -122,6 +141,26 @@ export async function makeRequest(url: string, options: RequestOptions) {
     headers.delete('User-Agent');
   }
 
+  // Honor provider backpressure without sleeping inside a client request.
+  // The full URL and effective headers distinguish accounts and regions.
+  const canDefer = (options.method ?? 'GET') === 'GET' && !options.body;
+  const rateKey = canDefer
+    ? 'retry:' +
+      createHash('sha256')
+        .update(JSON.stringify([urlObj.href, [...headers], options.forceProxy]))
+        .digest('hex')
+    : undefined;
+  const resumeAt = rateKey ? await urlCount.get(rateKey) : undefined;
+  if (resumeAt && resumeAt > Date.now()) {
+    return new Response(null, {
+      status: 429,
+      statusText: 'Too Many Requests',
+      headers: {
+        'Retry-After': String(Math.ceil((resumeAt - Date.now()) / 1000)),
+      },
+    });
+  }
+
   // block recursive requests
   const key = `${urlObj.toString()}-${options.forwardIp}`;
   const currentCount = (await urlCount.get(key)) ?? 0;
@@ -134,7 +173,7 @@ export async function makeRequest(url: string, options: RequestOptions) {
       'detected possible recursive requests, blocking'
     );
     throw new PossibleRecursiveRequestError(
-      `Possible recursive request to ${urlObj.toString()}`
+      `Possible recursive request to ${makeUrlLogSafe(urlObj.href)}`
     );
   }
   if (currentCount > 0) {
@@ -164,7 +203,7 @@ export async function makeRequest(url: string, options: RequestOptions) {
     'http request'
   );
 
-  const protectFromSsrf =
+  let protectFromSsrf =
     !options.skipSsrf &&
     !appConfig.bootstrap.allowPrivateUrls &&
     !sameOrigin(urlObj, appConfig.bootstrap.internalUrl);
@@ -176,6 +215,7 @@ export async function makeRequest(url: string, options: RequestOptions) {
 
   try {
     while (true) {
+      signal.throwIfAborted();
       if (protectFromSsrf) {
         await assertSafeOutboundUrl(currentUrl);
       }
@@ -185,12 +225,29 @@ export async function makeRequest(url: string, options: RequestOptions) {
         method,
         body,
         headers: headers,
-        dispatcher: dispatcher,
-        ...(protectFromSsrf ? { maxRedirections: 0 } : {}),
-        signal: AbortSignal.timeout(options.timeout),
+        dispatcher:
+          dispatcher ?? (protectFromSsrf ? publicHttpAgent : undefined),
+        redirect: options.rawOptions?.redirect === 'error' ? 'error' : 'manual',
+        signal,
       });
 
-      if (!protectFromSsrf || !isRedirectStatus(response.status)) {
+      if (rateKey && response.status === 429) {
+        const value = response.headers.get('retry-after')?.trim();
+        const now = Date.now();
+        const until = !value
+          ? now + 30_000
+          : /^\d+$/.test(value)
+            ? now + Number(value) * 1000
+            : Date.parse(value);
+        if (Number.isFinite(until) && until > now) {
+          const ttl = Math.min(86400, Math.ceil((until - now) / 1000));
+          await urlCount.set(rateKey, Math.min(until, now + ttl * 1000), ttl);
+        }
+      }
+      if (
+        !isRedirectStatus(response.status) ||
+        options.rawOptions?.redirect === 'manual'
+      ) {
         return response;
       }
 
@@ -203,7 +260,15 @@ export async function makeRequest(url: string, options: RequestOptions) {
         throw new SsrfError(`Too many redirects (max ${MAX_SSRF_REDIRECTS})`);
       }
       redirects += 1;
-      currentUrl = new URL(location, currentUrl);
+      const target = new URL(location, currentUrl);
+      if (target.origin !== currentUrl.origin) {
+        protectFromSsrf =
+          !options.skipSsrf && !appConfig.bootstrap.allowPrivateUrls;
+        headers = new Headers();
+        if (body && response.status !== 303 && response.status !== 302)
+          throw new SsrfError('Cannot forward request body across origins');
+      }
+      currentUrl = target;
       if (
         response.status === 303 ||
         (response.status === 302 && method !== 'GET')

@@ -64,6 +64,13 @@ describe('log URL redaction', () => {
         logger.error(
           {
             err: new Error('https://example.test/?token=fake-token'),
+            headers: { authorization: 'Bearer fake-auth' },
+            path: '/stremio/alias/fake-install/manifest.json',
+            builtin: '/builtins/live-tv/xtream/fake-config/manifest.json',
+            sourceUrl: 'https://example.test/fake-private.m3u',
+            nested: { password: 'fake-"escaped' },
+            user: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+            stream: 'https://example.test/live/fake-login/fake-pass/123.ts',
           },
           'Connecting to redis://fake-user:fake-password@localhost:6379'
         );
@@ -74,6 +81,7 @@ describe('log URL redaction', () => {
           expect(text).not.toContain('fake-user');
           expect(text).not.toContain('fake-password');
           expect(text).not.toContain('fake-token');
+          expect(text).not.toMatch(/fake-|aaaaaaaa|escaped/);
           expect(text).toContain('<redacted>');
           expect(text).toContain('localhost:6379');
         }

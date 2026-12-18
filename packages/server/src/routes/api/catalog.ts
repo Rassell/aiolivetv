@@ -1,4 +1,5 @@
 import { iptvOrgSourceUrl, iptvEpgSourceUrl } from '@aiolivetv/core';
+import { randomUUID } from 'node:crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { createResponse } from '../../utils/responses.js';
 import { catalogApiRateLimiter } from '../../middlewares/ratelimit.js';
@@ -8,7 +9,6 @@ import {
   createLogger,
   UserData,
   AIOStreams,
-  UserDataSchema,
   validateConfig,
   APIError,
   constants,
@@ -71,6 +71,12 @@ type Candidate = {
 
 type SourceDiagnostic = {
   instanceId: string;
+  presetId: string;
+  cached?: boolean;
+  lastSuccessAt?: string;
+  issue?: ReturnType<typeof classifySourceIssue> | 'no_epg';
+  stage: 'manifest' | 'catalog';
+  manifestMs?: number;
   name: string;
   presetType?: string;
   contributesChannels: boolean;
@@ -86,10 +92,47 @@ type SourceDiagnostic = {
   truncated?: boolean;
   skippedCatalogs?: string[];
 };
-const channelInventoryCache = Cache.getInstance<
-  string,
-  Array<{ diagnostic: SourceDiagnostic; found: Candidate[] } | undefined>
->('channel-scan-inventory', 16, 'memory');
+function classifySourceIssue(message: string) {
+  if (/\b429\b|too many requests|rate limit/i.test(message))
+    return 'rate_limit';
+  if (
+    /\b40[13]\b|unauthori[sz]ed|forbidden|credentials|authentication/i.test(
+      message
+    )
+  )
+    return 'credentials';
+  if (/invalid url|url protocol|invalid.*url/i.test(message)) return 'url';
+  if (/blocked|private (ip|address)|ssrf|network policy/i.test(message))
+    return 'network';
+  if (/\bdns\b|enotfound|eai_again|could not resolve/i.test(message))
+    return 'dns';
+  if (/\btls\b|\bssl\b|certificate/i.test(message)) return 'tls';
+  if (/timeout|timed out|time limit|deadline|aborted/i.test(message))
+    return 'timeout';
+  if (/scan limit|page limit|candidate limit/i.test(message)) return 'limit';
+  if (/parse|malformed|invalid|incomplete|unsupported|format/i.test(message))
+    return 'format';
+  return 'unavailable';
+}
+
+type InventoryEntry = { diagnostic: SourceDiagnostic; found: Candidate[] };
+type Inventory = {
+  id: string;
+  manifests: Record<string, string>;
+  expiresAt: number;
+  entries: InventoryEntry[];
+};
+const completeSource = ({ diagnostic }: InventoryEntry) =>
+  diagnostic.ok &&
+  !diagnostic.truncated &&
+  !diagnostic.skippedCatalogs?.some(
+    (catalog) => !catalog.endsWith(' (one-off events)')
+  );
+const channelInventoryCache = Cache.getInstance<string, Inventory>(
+  'channel-scan-inventory',
+  16,
+  'memory'
+);
 
 /**
  * Wall-clock budget for one Channels scan (`resources.timeouts.channelScan` /
@@ -168,6 +211,7 @@ async function validateDraft(
       // The Channels preview reports unreachable addons per source instead of
       // failing the whole scan because one manifest timed out.
       skipErrorsFromAddonsOrProxies: options?.lenientAddons === true,
+      deferAddonInitialisation: options?.lenientAddons === true,
       decryptValues: true,
       increasedManifestTimeout: true,
       bypassManifestCache: options?.bypassManifestCache ?? true,
@@ -294,6 +338,10 @@ router.post(
       res.write('\n');
     }, 5_000);
     const stopHeartbeat = () => clearInterval(heartbeat);
+    const scan = new AbortController();
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    const cancelScan = () => scan.abort();
+    res.once('close', cancelScan);
     res.once('close', stopHeartbeat);
     const respond = (
       status: number,
@@ -306,6 +354,9 @@ router.post(
     };
     try {
       const scanStartedAt = Date.now();
+      const scanId = randomUUID();
+      const scanManifestMs = new Map<string, number>();
+      const todayUtc = new Date(scanStartedAt).toISOString().slice(0, 10);
       const scanBudgetMs = channelScanBudgetMs();
       const autoMatch = req.body.autoMatch === true;
       const requestDeadline =
@@ -316,66 +367,153 @@ router.post(
         autoMatch && scanBudgetMs > 0
           ? scanStartedAt + Math.floor(scanBudgetMs * 0.8)
           : requestDeadline;
+      if (Number.isFinite(sourceScanDeadline)) {
+        deadlineTimer = setTimeout(
+          cancelScan,
+          Math.max(0, sourceScanDeadline - Date.now())
+        );
+      }
       const withinScanBudget = async <T>(
         request: () => Promise<T>
       ): Promise<T | 'deadline'> => {
-        const remaining = sourceScanDeadline - Date.now();
-        if (remaining <= 0) return 'deadline';
-        if (!Number.isFinite(remaining)) return request();
-        let timer: NodeJS.Timeout | undefined;
+        if (scan.signal.aborted || Date.now() >= sourceScanDeadline)
+          return 'deadline';
+        let stop!: () => void;
+        const cancelled = new Promise<'deadline'>((resolve) => {
+          stop = () => resolve('deadline');
+          scan.signal.addEventListener('abort', stop, { once: true });
+        });
         try {
-          return await Promise.race([
-            request(),
-            new Promise<'deadline'>((resolve) => {
-              timer = setTimeout(() => resolve('deadline'), remaining);
-            }),
-          ]);
+          return await Promise.race([cancelled, request()]);
         } finally {
-          clearTimeout(timer);
+          scan.signal.removeEventListener('abort', stop);
         }
       };
       const alternativesFor =
         typeof req.body.alternativesFor === 'string'
           ? req.body.alternativesFor
           : undefined;
-      if (req.body.refresh === true && !alternativesFor) {
-        const { presets } = UserDataSchema.pick({ presets: true }).parse(
-          req.body.userData
+      const selection = z
+        .array(z.string().min(1))
+        .min(1)
+        .optional()
+        .safeParse(req.body.refreshPresets);
+      const testOnly = req.body.testOnly === true;
+      if (
+        !selection.success ||
+        (testOnly && selection.data?.length !== 1) ||
+        (selection.data && (alternativesFor || req.body.refresh !== true))
+      ) {
+        respond(
+          400,
+          createResponse({
+            success: false,
+            error: {
+              code: constants.ErrorCode.BAD_REQUEST,
+              message: 'Invalid source selection.',
+            },
+          })
         );
+        return;
+      }
+      const targets = selection.data ? new Set(selection.data) : undefined;
+      const expiredInventory = () =>
+        respond(
+          409,
+          createResponse({
+            success: false,
+            error: {
+              code: constants.ErrorCode.BAD_REQUEST,
+              message:
+                'Source inventory changed or expired. Refresh all channels first.',
+            },
+          })
+        );
+      const invalidateSources = (presets: UserData['presets']) => {
         for (const preset of presets) {
           if (preset.type === 'iptv-org' || preset.type === 'iptv-epg') {
             const guide = preset.type === 'iptv-epg';
             const countries = preset.options.countries ?? [guide ? 'gb' : 'uk'];
             if (Array.isArray(countries))
               for (const country of countries) {
-                if (guide) clearXmltvSourceCache(iptvEpgSourceUrl(country));
-                else clearM3uSourceCache(iptvOrgSourceUrl(country));
+                if (guide)
+                  clearXmltvSourceCache(iptvEpgSourceUrl(country), true);
+                else clearM3uSourceCache(iptvOrgSourceUrl(country), true);
               }
           }
           if (typeof preset.options.sourceUrl !== 'string') continue;
           if (preset.type === 'm3u')
-            clearM3uSourceCache(preset.options.sourceUrl);
+            clearM3uSourceCache(preset.options.sourceUrl, true);
           if (preset.type === 'xmltv')
-            clearXmltvSourceCache(preset.options.sourceUrl);
+            clearXmltvSourceCache(preset.options.sourceUrl, true);
         }
-      }
+      };
       const prepared = await withinScanBudget(async () => {
         const validatedUserData = await validateDraft(req, req.body.userData, {
           lenientAddons: true,
           bypassManifestCache: !alternativesFor,
         });
-        if (Date.now() >= sourceScanDeadline) return 'deadline' as const;
+        if (scan.signal.aborted || Date.now() >= sourceScanDeadline)
+          return 'deadline' as const;
         const configuredMappings = validatedUserData.channelMappings ?? [];
         const channelOrder = validatedUserData.channelOrder;
         validatedUserData.channelMappings = undefined;
         validatedUserData.channelOrder = undefined;
-        const aio = await new AIOStreams(validatedUserData, {
-          bypassCatalogCache: req.body.refresh === true,
-          bypassManifestCache: !alternativesFor,
-        }).initialise();
-        return { validatedUserData, channelOrder, configuredMappings, aio };
+        const inventoryKey = getSimpleTextHash(
+          JSON.stringify({ config: validatedUserData, day: todayUtc })
+        );
+        const previous = testOnly
+          ? undefined
+          : await channelInventoryCache.get(inventoryKey);
+        const presets = validatedUserData.presets.filter(
+          (p) => !targets || targets.has(p.instanceId)
+        );
+        if (
+          targets &&
+          (presets.length !== targets.size ||
+            presets.some((p) => !p.enabled) ||
+            (!testOnly &&
+              (!previous ||
+                previous.id !== req.body.inventoryId ||
+                previous.expiresAt <= Date.now())))
+        ) {
+          return 'expired' as const;
+        }
+        if (req.body.refresh === true && !alternativesFor)
+          invalidateSources(presets);
+        // Filtering before initialisation also avoids non-target manifest requests.
+        const aio = await new AIOStreams(
+          { ...validatedUserData, presets },
+          {
+            scanSignal: scan.signal,
+            scanManifestMs,
+            increasedManifestTimeout: true,
+            bypassCatalogCache: req.body.refresh === true,
+            bypassManifestCache: !alternativesFor,
+          }
+        ).initialise();
+        return {
+          channelOrder,
+          configuredMappings,
+          aio,
+          inventoryKey,
+          previous,
+        };
       });
+      if (prepared === 'expired') {
+        expiredInventory();
+        return;
+      }
       if (prepared === 'deadline') {
+        logger.warn(
+          {
+            reason: res.destroyed
+              ? 'client_disconnected'
+              : 'initialisation_timeout',
+            durationMs: Date.now() - scanStartedAt,
+          },
+          'channel scan stopped'
+        );
         respond(
           503,
           createResponse({
@@ -389,8 +527,9 @@ router.post(
         );
         return;
       }
-      const { validatedUserData, channelOrder, configuredMappings, aio } =
+      const { channelOrder, configuredMappings, aio, inventoryKey, previous } =
         prepared;
+      const preparedAt = Date.now();
       const configuredById = new Map(
         configuredMappings.map((mapping) => [mapping.id, mapping])
       );
@@ -415,6 +554,7 @@ router.post(
           Candidate & {
             channelId: string;
             confidence: number;
+            matchReasons?: string[];
             enabled: boolean;
             url?: string;
             headers?: Record<string, string>;
@@ -460,8 +600,8 @@ router.post(
         );
 
       const sources = new Map<string, SourceDiagnostic>();
-      const todayUtc = new Date().toISOString().slice(0, 10);
       let scanTruncated = false;
+      const stopReasons = new Set<string>();
       let matchingTruncated = false;
       let matchingPairs = 0;
       const matchingCheckpoint = async (yieldToRequests = false) => {
@@ -544,6 +684,9 @@ router.post(
           );
         const diagnostic: SourceDiagnostic = {
           instanceId,
+          presetId: addon.preset.id ?? instanceId,
+          stage: 'catalog',
+          manifestMs: scanManifestMs.get(instanceId),
           name: addon.name,
           presetType: addon.preset.type,
           contributesChannels,
@@ -559,7 +702,8 @@ router.post(
         const foundKeys = new Set<string>();
         const errors: string[] = [];
         const skippedCatalogs: string[] = [];
-        const markTruncated = (reason: string) => {
+        const markTruncated = (code: string, reason: string) => {
+          stopReasons.add(code);
           scanTruncated = true;
           diagnostic.truncated = true;
           errors.push(reason);
@@ -609,13 +753,17 @@ router.post(
           const seenCatalogItems = new Set<string>();
           while (true) {
             if (res.destroyed) {
-              markTruncated(`${catalog.id}: channel scan cancelled`);
+              markTruncated(
+                'client_disconnected',
+                `${catalog.id}: channel scan cancelled`
+              );
               stopped = true;
               break;
             }
             page++;
             if (!alternativesFor && page > MAX_CATALOG_PAGES) {
               markTruncated(
+                'pagination_limit',
                 `${catalog.id}: reached the ${MAX_CATALOG_PAGES} page scan limit; more channels may be available`
               );
               break;
@@ -633,10 +781,9 @@ router.post(
               extras || undefined
             );
             if (response === 'deadline') {
-              scanTruncated = true;
-              diagnostic.truncated = true;
-              errors.push(
-                `${catalog.id}: stopped at the ${Math.round(scanBudgetMs / 1000)}s scan time limit (page ${page})`
+              markTruncated(
+                res.destroyed ? 'client_disconnected' : 'source_scan_deadline',
+                `${catalog.id}: stopped at the ${Math.round((sourceScanDeadline - scanStartedAt) / 1000)}s scan time limit (page ${page})`
               );
               stopped = true;
               break;
@@ -653,6 +800,12 @@ router.post(
                 `${catalog.id}${page > 1 ? ` (page ${page})` : ''}: ${catalogErrorMessage(response)}`
               );
               break;
+            }
+            if (response.errors?.length) {
+              markTruncated(
+                'partial_source',
+                `${catalog.id}: ${catalogErrorMessage(response)}`
+              );
             }
             const items = catalogPageItems(response);
             let added = 0;
@@ -702,6 +855,7 @@ router.post(
                 skip + items.length >= MAX_CHANNELS_PER_CATALOG)
             ) {
               markTruncated(
+                'candidate_limit',
                 `${catalog.id}: reached the ${maxCandidates} candidate scan limit; more channels may be available`
               );
               break;
@@ -737,13 +891,16 @@ router.post(
         if (skippedCatalogs.length > 0) {
           diagnostic.skippedCatalogs = skippedCatalogs;
         }
-        diagnostic.durationMs = Date.now() - startedAt;
+        diagnostic.durationMs =
+          Date.now() - startedAt + (diagnostic.manifestMs ?? 0);
         diagnostic.fetchedAt = new Date().toISOString();
         if (!diagnostic.ok) {
+          diagnostic.issue = classifySourceIssue(diagnostic.error ?? '');
           logger.warn(
             {
-              source: addon.name,
-              err: diagnostic.error,
+              scanId,
+              source: getSimpleTextHash(instanceId).slice(0, 12),
+              issue: diagnostic.issue,
               durationMs: diagnostic.durationMs,
             },
             'channel scan source had errors'
@@ -754,88 +911,172 @@ router.post(
 
       // Sources are scanned in parallel: one slow addon no longer delays the
       // others. Pages within a single catalog remain sequential.
-      const inventoryKey = getSimpleTextHash(
-        JSON.stringify({
-          config: validatedUserData,
-          manifests: aio
-            .getAddons()
-            .map((addon) => aio.getManifest(addon.instanceId!)),
-          day: todayUtc,
-        })
+      const manifests = Object.fromEntries(
+        aio
+          .getAddons()
+          .map((addon) => [
+            addon.instanceId!,
+            getSimpleTextHash(
+              JSON.stringify(aio.getManifest(addon.instanceId!) ?? null)
+            ),
+          ])
       );
-      // Initial scans/refreshes replace the inventory; alternatives reuse it.
-      if (!alternativesFor) await channelInventoryCache.delete(inventoryKey);
-      const cachedInventory = alternativesFor
-        ? await channelInventoryCache.get(inventoryKey)
-        : undefined;
+      const alternativeKey = `${inventoryKey}:alternatives:${previous?.id ?? 'none'}`;
+      const reusable =
+        alternativesFor &&
+        previous &&
+        !aio.getInitialisationErrors().length &&
+        previous.entries.every(completeSource) &&
+        Object.keys(previous.manifests).length ===
+          Object.keys(manifests).length &&
+        Object.entries(manifests).every(
+          ([id, hash]) => previous.manifests[id] === hash
+        );
+      const alternative =
+        alternativesFor && !reusable
+          ? await channelInventoryCache.get(alternativeKey)
+          : undefined;
+      const cachedInventory = reusable
+        ? previous.entries
+        : alternative &&
+            !aio.getInitialisationErrors().length &&
+            JSON.stringify(alternative.manifests) === JSON.stringify(manifests)
+          ? alternative.entries
+          : undefined;
+      const scanSources = async () => {
+        const addons = aio.getAddons();
+        const results = new Array<Awaited<ReturnType<typeof scanAddon>>>(
+          addons.length
+        );
+        let next = 0;
+        const worker = async () => {
+          while (next < addons.length) {
+            const index = next++;
+            results[index] = await scanAddon(addons[index]);
+          }
+        };
+        // Preserve source order regardless of completion order.
+        await Promise.all(
+          Array.from({ length: Math.min(4, addons.length) }, worker)
+        );
+        return results;
+      };
       const scanned =
-        cachedInventory ?? (await Promise.all(aio.getAddons().map(scanAddon)));
-      if (
-        !cachedInventory &&
-        !scanTruncated &&
-        aio.getInitialisationErrors().length === 0 &&
-        scanned.every(
-          (result) =>
-            !result ||
-            (result.diagnostic.ok &&
-              (result.diagnostic.skippedCatalogs ?? []).every((catalog) =>
-                catalog.endsWith(' (one-off events)')
-              ))
-        ) &&
-        Buffer.byteLength(JSON.stringify(scanned)) <= 4 * 1024 * 1024
-      ) {
-        await channelInventoryCache.set(inventoryKey, scanned, 300);
+        cachedInventory ??
+        (await scanSources()).filter(
+          (entry): entry is InventoryEntry => !!entry
+        );
+      clearTimeout(deadlineTimer);
+      if (res.destroyed) {
+        logger.debug({ reason: 'client_disconnected' }, 'channel scan stopped');
+        return;
       }
-      for (const result of scanned) {
-        if (!result) continue;
-        sources.set(result.diagnostic.instanceId, result.diagnostic);
-        for (const candidate of result.found) {
-          const key = `${candidate.addonId}\0${candidate.id}`;
-          if (!candidates.has(key)) candidates.set(key, candidate);
-        }
-      }
-      logger.info(
-        {
-          durationMs: Date.now() - scanStartedAt,
-          budgetMs: scanBudgetMs || null,
-          truncated: scanTruncated,
-          candidates: candidates.size,
-          sources: [...sources.values()].map((source) => ({
-            name: source.name,
-            ok: source.ok,
-            durationMs: source.durationMs,
-          })),
-        },
-        'channel scan complete'
-      );
-
       for (const entry of aio.getInitialisationErrors()) {
         const instanceId = entry.addon.instanceId;
-        if (!instanceId || sources.has(instanceId)) continue;
+        if (
+          !instanceId ||
+          scanned.some((item) => item.diagnostic.instanceId === instanceId)
+        )
+          continue;
         const presetType =
           'preset' in entry.addon
             ? entry.addon.preset.type
             : 'type' in entry.addon
               ? entry.addon.type
               : undefined;
-        sources.set(instanceId, {
-          instanceId,
-          name:
-            'name' in entry.addon && entry.addon.name
-              ? entry.addon.name
-              : presetType || instanceId,
-          presetType,
-          contributesChannels: false,
-          canStream: false,
-          epgProvider: false,
-          ok: false,
-          error: entry.error,
-          durationMs: 0,
-          fetchedAt: new Date().toISOString(),
+        scanned.push({
+          found: [],
+          diagnostic: {
+            instanceId,
+            presetId:
+              ('preset' in entry.addon ? entry.addon.preset.id : undefined) ??
+              instanceId,
+            stage: 'manifest',
+            manifestMs: scanManifestMs.get(instanceId),
+            issue: classifySourceIssue(entry.error),
+            name:
+              'name' in entry.addon && entry.addon.name
+                ? entry.addon.name
+                : presetType || instanceId,
+            presetType,
+            contributesChannels: false,
+            canStream: false,
+            epgProvider: false,
+            ok: false,
+            error: entry.error,
+            durationMs:
+              scanManifestMs.get(instanceId) ?? preparedAt - scanStartedAt,
+            fetchedAt: new Date().toISOString(),
+            channelCount: 0,
+            streamCount: 0,
+          },
+        });
+      }
+      const prior = new Map(
+        previous?.entries.map((entry) => [entry.diagnostic.instanceId, entry])
+      );
+      for (const result of scanned) {
+        const d = result.diagnostic;
+        const old = prior.get(d.instanceId);
+        if (cachedInventory) d.cached = true;
+        if (completeSource(result)) d.lastSuccessAt = d.fetchedAt;
+        else {
+          d.lastSuccessAt = old?.diagnostic.lastSuccessAt;
+          // Preserve only previously complete metadata, never credentials or
+          // playback URLs. Do not mask an access denial or policy change.
+          if (
+            targets &&
+            old &&
+            d.lastSuccessAt &&
+            (completeSource(old) || old.diagnostic.cached) &&
+            !['credentials', 'network', 'url'].includes(d.issue ?? '')
+          ) {
+            result.found = old.found;
+            d.cached = true;
+            d.programCount = old.diagnostic.programCount;
+          }
+        }
+        if (
+          d.ok &&
+          !d.epgProvider &&
+          ['xmltv', 'iptv-epg'].includes(d.presetType ?? '')
+        )
+          d.issue = 'no_epg';
+      }
+      if (targets && previous) {
+        for (const entry of previous.entries) {
+          if (targets.has(entry.diagnostic.presetId)) continue;
+          scanned.push({
+            ...entry,
+            diagnostic: {
+              ...entry.diagnostic,
+              cached: !!entry.diagnostic.lastSuccessAt,
+            },
+          });
+        }
+        // Candidate order is a matching tie-breaker, not completion order.
+        const order = new Map(
+          previous.entries.map((entry, i) => [entry.diagnostic.instanceId, i])
+        );
+        scanned.sort(
+          (a, b) =>
+            (order.get(a.diagnostic.instanceId) ?? Infinity) -
+            (order.get(b.diagnostic.instanceId) ?? Infinity)
+        );
+      }
+      for (const { diagnostic, found } of scanned) {
+        sources.set(diagnostic.instanceId, {
+          ...diagnostic,
           channelCount: 0,
           streamCount: 0,
         });
+        if (diagnostic.truncated) scanTruncated = true;
+        for (const candidate of found) {
+          const key = `${candidate.addonId}\0${candidate.id}`;
+          if (!candidates.has(key)) candidates.set(key, candidate);
+        }
       }
+      const scannedAt = Date.now();
 
       const streamCandidates = [...candidates.values()].filter(
         (candidate) => candidate.canStream
@@ -845,6 +1086,45 @@ router.post(
         if (!source) continue;
         if (candidate.contributesChannels) source.channelCount += 1;
         if (candidate.canStream) source.streamCount += 1;
+      }
+      const scanInfo = {
+        scanId,
+        version: appConfig.bootstrap?.version,
+        runtime: process.version,
+        preparationMs: preparedAt - scanStartedAt,
+        inventoryMs: scannedAt - preparedAt,
+        budgetMs: scanBudgetMs || null,
+        truncated: scanTruncated,
+      };
+      if (testOnly) {
+        logger.info(
+          {
+            scanId,
+            durationMs: Date.now() - scanStartedAt,
+            issues: scanned.map(({ diagnostic }) => diagnostic.issue ?? 'ok'),
+          },
+          'source test complete'
+        );
+        respond(
+          200,
+          createResponse({
+            success: true,
+            data: {
+              channels: [],
+              sources: [...sources.values()],
+              unmatchedStreams: [],
+              unavailableStreams: [],
+              duplicates: [],
+              removedChannels: [],
+              scan: {
+                ...scanInfo,
+                durationMs: Date.now() - scanStartedAt,
+                processingMs: 0,
+              },
+            },
+          })
+        );
+        return;
       }
       const channels: Channel[] = [];
       const unavailableStreams: UnavailableStream[] = [];
@@ -864,7 +1144,10 @@ router.post(
           name: channel.name,
           poster: channel.poster,
           addonId: channel.canonicalAddonId,
-          addonName: addon?.name ?? channel.canonicalAddonId,
+          addonName:
+            sources.get(channel.canonicalAddonId)?.name ??
+            addon?.name ??
+            channel.canonicalAddonId,
           epgProvider: false,
           canStream: false,
           contributesChannels: true,
@@ -908,7 +1191,8 @@ router.post(
         channel: Channel,
         candidate: Candidate,
         confidence: number,
-        enabled = true
+        enabled = true,
+        matchReasons?: string[]
       ) => {
         if (!candidate.canStream) return;
         channel.mappings.push({
@@ -918,6 +1202,7 @@ router.post(
             : undefined,
           channelId: candidate.id,
           confidence,
+          ...(matchReasons?.length ? { matchReasons } : {}),
           enabled,
           declared: declaredForCandidate(candidate),
         });
@@ -997,7 +1282,8 @@ router.post(
         channel.mappings.push({
           id: source.channelId,
           addonId: source.addonId,
-          addonName: addon?.name ?? source.addonId,
+          addonName:
+            sources.get(source.addonId)?.name ?? addon?.name ?? source.addonId,
           channelId: source.channelId,
           name: source.name ?? source.channelId,
           poster: null,
@@ -1120,7 +1406,9 @@ router.post(
             poster: channel.poster,
             addonId: channel.canonicalAddonId,
             addonName:
-              aio.getAddon(channel.canonicalAddonId)?.name ?? 'Channel',
+              sources.get(channel.canonicalAddonId)?.name ??
+              aio.getAddon(channel.canonicalAddonId)?.name ??
+              'Channel',
             epgProvider: false,
             canStream: false,
             contributesChannels: true,
@@ -1168,8 +1456,12 @@ router.post(
           if (bindsOwnCatalogStreams(candidate)) continue;
           if (assigned.has(candidateKey(candidate.addonId, candidate.id)))
             continue;
-          let best: { channel: Channel; confidence: number } | undefined;
-          let suggestion: { channel: Channel; confidence: number } | undefined;
+          let best:
+            | { channel: Channel; confidence: number; reasons: string[] }
+            | undefined;
+          let suggestion:
+            | { channel: Channel; confidence: number; reasons: string[] }
+            | undefined;
           if (await matchingCheckpoint()) {
             for (const channel of channels) {
               if (
@@ -1181,27 +1473,29 @@ router.post(
               )
                 continue;
               if (!(await nextMatchingPair())) break;
+              const reasons: string[] = [];
               const confidence = getPreparedChannelMatchConfidence(
                 prepareCandidate(candidate),
-                prepareCanonical(channel)
+                prepareCanonical(channel),
+                reasons
               );
               if (
                 confidence > 0 &&
                 (!suggestion || confidence > suggestion.confidence)
               ) {
-                suggestion = { channel, confidence };
+                suggestion = { channel, confidence, reasons };
               }
               if (
                 isHighConfidenceChannelMatch(confidence) &&
                 (!best || confidence > best.confidence)
               )
-                best = { channel, confidence };
+                best = { channel, confidence, reasons };
             }
           }
           if (!(await matchingCheckpoint())) break;
           if (best) {
             if (!isRejected(best.channel.id, candidate)) {
-              addStreamSource(best.channel, candidate, 1);
+              addStreamSource(best.channel, candidate, 1, true, best.reasons);
             }
           } else if (
             suggestion &&
@@ -1211,7 +1505,9 @@ router.post(
             addStreamSource(
               suggestion.channel,
               candidate,
-              suggestion.confidence
+              suggestion.confidence,
+              true,
+              suggestion.reasons
             );
           } else if (candidate.contributesChannels) {
             const channel: Channel = {
@@ -1268,6 +1564,8 @@ router.post(
             return {
               ...channel,
               epgSource: configured?.epgSource,
+              epgMode: configured?.epgMode,
+              epgFallbackSources: configured?.epgFallbackSources,
               availableEpgSources: alternativesFor
                 ? [...candidates.values()]
                     .filter(
@@ -1314,6 +1612,76 @@ router.post(
       const sortedVisibleChannels = sortLiveCatalogItems(visibleChannels, {
         channelOrder,
       });
+      // Publish only once matching has finished. Cancellation and isolated
+      // tests must leave the revision currently on screen usable.
+      if (res.destroyed) return;
+      let inventoryId: string | undefined;
+      if (
+        !alternativesFor ||
+        (!cachedInventory && scanned.every(completeSource))
+      ) {
+        if (
+          targets &&
+          previous &&
+          (previous.expiresAt <= Date.now() ||
+            (await channelInventoryCache.get(inventoryKey))?.id !== previous.id)
+        ) {
+          expiredInventory();
+          return;
+        }
+        const snapshot: Inventory = {
+          id: randomUUID(),
+          manifests: targets
+            ? { ...previous?.manifests, ...manifests }
+            : manifests,
+          entries: scanned,
+          expiresAt:
+            targets && previous ? previous.expiresAt : Date.now() + 300_000,
+        };
+        const ttl = Math.floor((snapshot.expiresAt - Date.now()) / 1000);
+        if (
+          ttl > 0 &&
+          Buffer.byteLength(JSON.stringify(snapshot)) <= 4 * 1024 * 1024
+        ) {
+          await channelInventoryCache.set(
+            alternativesFor ? alternativeKey : inventoryKey,
+            snapshot,
+            ttl
+          );
+          if (!alternativesFor) inventoryId = snapshot.id;
+        } else if (!alternativesFor)
+          await channelInventoryCache.delete(inventoryKey);
+      }
+      const finishedAt = Date.now();
+      const diagnostics = [...sources.values()];
+      if (matchingTruncated) stopReasons.add('matching_limit');
+      if (diagnostics.some((source) => !source.ok))
+        stopReasons.add('source_error');
+      logger.info(
+        {
+          scanId,
+          durationMs: finishedAt - scanStartedAt,
+          preparationMs: preparedAt - scanStartedAt,
+          inventoryMs: scannedAt - preparedAt,
+          processingMs: finishedAt - scannedAt,
+          cachedInventory: Boolean(cachedInventory),
+          budgetMs: scanBudgetMs || null,
+          truncated: scanTruncated,
+          stopReasons: [...stopReasons],
+          candidates: candidates.size,
+          sources: diagnostics.map(
+            ({ instanceId, stage, issue, cached, ok, durationMs }) => ({
+              source: getSimpleTextHash(instanceId).slice(0, 12),
+              stage,
+              issue,
+              cached: !!cached,
+              ok,
+              durationMs,
+            })
+          ),
+        },
+        'channel scan complete'
+      );
       respond(
         200,
         createResponse({
@@ -1328,9 +1696,10 @@ router.post(
             duplicates: findPossibleDuplicateChannels(sortedVisibleChannels),
             removedChannels,
             scan: {
+              ...scanInfo,
+              inventoryId,
+              processingMs: finishedAt - scannedAt,
               durationMs: Date.now() - scanStartedAt,
-              budgetMs: scanBudgetMs || null,
-              truncated: scanTruncated,
               matchingTruncated,
               matchingPairs,
             },
@@ -1354,6 +1723,9 @@ router.post(
         next(apiError);
       }
     } finally {
+      clearTimeout(deadlineTimer);
+      res.off('close', cancelScan);
+      cancelScan();
       stopHeartbeat();
       res.off('close', stopHeartbeat);
     }

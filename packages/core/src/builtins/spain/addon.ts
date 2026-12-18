@@ -2,7 +2,11 @@ import { z } from 'zod';
 import type { Manifest, Meta, MetaPreview, Stream } from '../../db/index.js';
 import { Cache } from '../../utils/index.js';
 import { TV_TYPE } from '../../utils/constants.js';
-import { APIError, ErrorCode } from '../../utils/constants.js';
+import {
+  APIError,
+  ErrorCode,
+  ChannelNotFoundError,
+} from '../../utils/constants.js';
 import {
   applyEpgTimeShift,
   bareChannelPreview,
@@ -140,7 +144,7 @@ function channelMeta(channel: MetaPreview, videos: Videos): Meta {
 function findChannel(channels: MetaPreview[], id: string): MetaPreview {
   const key = decodeChannelId(id);
   const channel = channels.find((item) => decodeChannelId(item.id) === key);
-  if (!channel) throw new Error(`Channel not found: ${key}`);
+  if (!channel) throw new ChannelNotFoundError();
   return channel;
 }
 

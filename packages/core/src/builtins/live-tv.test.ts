@@ -1,4 +1,5 @@
 import { gzipSync } from 'node:zlib';
+import { Response as HttpResponse } from 'undici';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UserData } from '../db/index.js';
 
@@ -29,8 +30,12 @@ const {
   ...m3u,
   ...xmltv,
 }));
-const { applyEpgTimeShift, parseCatalogExtras, toContentRatings } =
-  await import('./live-tv/epg.js');
+const {
+  applyEpgTimeShift,
+  combineChannelSchedules,
+  parseCatalogExtras,
+  toContentRatings,
+} = await import('./live-tv/epg.js');
 const { normalizeChannelGroup } = await import('../utils/channelName.js');
 const {
   getChannelMapping,
@@ -260,6 +265,38 @@ describe('live TV sources', () => {
       101
     );
   });
+  it('explains transport failures without exposing the full source URL', async () => {
+    const { fetchSourceText } = await import('./live-tv/shared.js');
+    const config = {
+      sourceUrl: 'https://example.com/private/guide.xml?token=secret',
+      timeout: 1000,
+      timeShiftMinutes: 0,
+    };
+    const failure = (cause: unknown) =>
+      Object.assign(new TypeError('fetch failed'), { cause });
+    vi.mocked(makeRequest)
+      .mockRejectedValueOnce(
+        failure(Object.assign(new Error('lookup'), { code: 'ENOTFOUND' }))
+      )
+      .mockRejectedValueOnce(
+        failure(
+          Object.assign(new Error('certificate'), {
+            code: 'CERT_HAS_EXPIRED',
+          })
+        )
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('timed out'), { name: 'TimeoutError' })
+      );
+    const dnsError = await fetchSourceText(config).catch((error) => error);
+    expect(dnsError).toBeInstanceOf(Error);
+    expect((dnsError as Error).message).toContain('DNS resolution failed');
+    expect((dnsError as Error).message).not.toContain('/private/guide.xml');
+    await expect(fetchSourceText(config)).rejects.toThrow(
+      'TLS verification failed'
+    );
+    await expect(fetchSourceText(config)).rejects.toThrow('Request timed out');
+  });
   it('prunes all expired sources and bounds retained input bytes', async () => {
     const { trimSourceCache } = await import('./live-tv/shared.js');
     const entries = new Map([
@@ -336,6 +373,50 @@ describe('live TV sources', () => {
       startTime: '2026-06-28T12:30:00.000Z',
       endTime: '2026-06-28T13:30:00.000Z',
     });
+  });
+
+  it('combines explicit guide fallbacks without clipping preferred programmes', () => {
+    const programme = (id: string, start: string, end: string) => ({
+      id,
+      title: id,
+      startTime: start,
+      endTime: end,
+    });
+    const preferred = [
+      programme('p1', '2026-10-21T10:00:00Z', '2026-10-21T11:00:00Z'),
+      programme('p2', '2026-10-21T12:00:00Z', '2026-10-21T13:00:00Z'),
+    ];
+    const backup = [
+      programme('b1', '2026-10-21T10:30:00Z', '2026-10-21T11:30:00Z'),
+      programme('b2', '2026-10-21T11:00:00Z', '2026-10-21T12:00:00Z'),
+      programme('b3', '2026-10-21T13:00:00Z', '2026-10-21T14:00:00Z'),
+    ];
+    expect(combineChannelSchedules([[], backup], 'strict')).toEqual([]);
+    expect(combineChannelSchedules([[], backup], 'fallback')).toEqual(backup);
+    expect(combineChannelSchedules([preferred, backup], 'strict')).toEqual(
+      preferred
+    );
+    expect(combineChannelSchedules([preferred, backup], 'fallback')).toEqual(
+      preferred
+    );
+    expect(combineChannelSchedules([preferred, backup], 'merge')).toEqual([
+      preferred[0],
+      backup[1],
+      preferred[1],
+      backup[2],
+    ]);
+    expect(
+      combineChannelSchedules(
+        [
+          [programme('late', '2026-10-21T12:00:00Z', '2026-10-21T13:00:00Z')],
+          [
+            programme('invalid', 'not-a-date', '2026-10-21T10:00:00Z'),
+            programme('early', '2026-10-21T08:00:00Z', '2026-10-21T09:00:00Z'),
+          ],
+        ],
+        'merge'
+      ).map((video) => video.id)
+    ).toEqual(['early', 'late']);
   });
 
   it('fills missing content rating icons from age-rating-kit', () => {
@@ -678,6 +759,90 @@ https://example.com/d.m3u8`);
     expect(makeRequest).toHaveBeenCalledTimes(1);
   });
 
+  it('retains pending playlist metadata across a parser yield and a final line without newline', async () => {
+    const { parseM3uAsync } = await import('./m3u-reader/parser.js');
+    const playlist =
+      '#EXTM3U\r\n' +
+      '# comment\r\n'.repeat(2045) +
+      '#EXTINF:-1 tvg-id="bbc",BBC\r\n#EXTVLCOPT:http-user-agent=Player\r\nhttps://example.com/live';
+    expect(await parseM3uAsync(playlist)).toMatchObject([
+      {
+        channelId: 'bbc',
+        headers: { 'User-Agent': 'Player' },
+        url: 'https://example.com/live',
+      },
+    ]);
+  });
+
+  it('shares refreshes but never serves stale playback or extends the maximum age', async () => {
+    const { requireFreshSource } = await import('./live-tv/shared.js');
+    const sourceUrl = 'https://example.com/refresh.m3u';
+    const addon = new M3uAddon({ sourceUrl, timeout: 1000 });
+    vi.mocked(makeRequest)
+      .mockResolvedValueOnce(
+        sourceResponse(
+          '#EXTM3U\n#EXTINF:-1 tvg-id="bbc",BBC One\nhttps://example.com/live'
+        )
+      )
+      .mockRejectedValue(new Error('offline'));
+    const catalog = await addon.getCatalog();
+    clearM3uSourceCache(sourceUrl, true);
+    await Promise.all([
+      expect(addon.getCatalog()).resolves.toEqual(catalog),
+      expect(addon.getStreams(catalog[0].id)).rejects.toThrow(),
+    ]);
+    expect(await addon.getCatalog()).toEqual(catalog);
+    await expect(requireFreshSource(() => addon.getCatalog())).rejects.toThrow(
+      /Could not fetch/
+    );
+    expect(await addon.getCatalog()).toEqual(catalog);
+    expect(makeRequest).toHaveBeenCalledTimes(2);
+    await expect(addon.getStreams(catalog[0].id)).rejects.toThrow();
+    expect(makeRequest).toHaveBeenCalledTimes(3);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1_800_001);
+    try {
+      await expect(addon.getCatalog()).rejects.toThrow();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('keeps a useful guide after a truncated refresh and accepts a valid empty replacement', async () => {
+    const sourceUrl = 'https://example.com/guide.xml';
+    const addon = new XmltvAddon({ sourceUrl, timeout: 1000 });
+    vi.mocked(makeRequest)
+      .mockResolvedValueOnce(
+        sourceResponse(
+          '<tv><channel id="a"><display-name>A</display-name></channel><programme channel="a" start="20990101120000 +0000" stop="20990101130000 +0000"><title>Test</title></programme></tv>'
+        )
+      )
+      .mockResolvedValueOnce(sourceResponse('<tv><channel id="a">'))
+      .mockResolvedValueOnce(sourceResponse('<tv/>'));
+    expect(await addon.getCatalog()).toHaveLength(1);
+    clearXmltvSourceCache(sourceUrl, true);
+    expect(await addon.getCatalog()).toHaveLength(1);
+    clearXmltvSourceCache(sourceUrl, true);
+    expect(await addon.getCatalog()).toHaveLength(0);
+    expect(
+      (await addon.getManifest()).behaviorHints?.epgProvider
+    ).toBeUndefined();
+  });
+
+  it('drops previous metadata on authorization denial', async () => {
+    const sourceUrl = 'https://example.com/private.m3u';
+    const addon = new M3uAddon({ sourceUrl, timeout: 1000 });
+    vi.mocked(makeRequest)
+      .mockResolvedValueOnce(
+        sourceResponse('#EXTM3U\n#EXTINF:-1,BBC\nhttps://example.com/live')
+      )
+      .mockResolvedValueOnce(new HttpResponse(null, { status: 403 }))
+      .mockRejectedValueOnce(new Error('offline'));
+    await addon.getCatalog();
+    clearM3uSourceCache(sourceUrl, true);
+    await expect(addon.getCatalog()).rejects.toThrow(/403/);
+    await expect(addon.getCatalog()).rejects.toThrow(/Could not fetch/);
+  });
+
   it('reloads an expired M3U source and retries failed downloads', async () => {
     const config = {
       sourceUrl: 'https://example.com/expire.m3u',
@@ -688,15 +853,15 @@ https://example.com/d.m3u8`);
     await expect(addon.getCatalog()).rejects.toThrow(
       'Could not fetch source from example.com'
     );
-    vi.mocked(makeRequest).mockResolvedValue(
+    vi.mocked(makeRequest).mockImplementation(async () =>
       sourceResponse(
         '#EXTM3U\n#EXTINF:-1 tvg-id="bbc",BBC One\nhttps://example.com/bbc.m3u8'
       )
     );
-    await addon.getCatalog();
+    expect(await addon.getCatalog()).toHaveLength(1);
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300_001);
     try {
-      await addon.getCatalog();
+      expect(await addon.getCatalog()).toHaveLength(1);
       expect(makeRequest).toHaveBeenCalledTimes(3);
     } finally {
       clock.mockRestore();

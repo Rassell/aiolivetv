@@ -3,12 +3,12 @@ import http from 'http';
 
 const PORT = process.env.PORT || 3000;
 
-function checkHealth(retries = 0) {
+function checkHealth() {
   const options = {
     host: 'localhost',
     port: PORT,
-    path: '/api/v1/status',
-    timeout: 15000,
+    path: '/healthz',
+    timeout: 4000,
     method: 'GET',
   };
 

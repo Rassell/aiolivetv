@@ -1,28 +1,26 @@
 import { z } from 'zod';
 import type { Manifest, Meta, MetaPreview, Stream } from '../../db/index.js';
-import { TV_TYPE } from '../../utils/constants.js';
+import { TV_TYPE, ChannelNotFoundError } from '../../utils/constants.js';
 import { resolveNotWebReady } from '../../streams/web-readiness.js';
 import {
   CHANNEL_ID_PREFIX,
   decodeChannelId,
   encodeChannelId,
-  fetchSourceText,
   LiveTvSourceConfig,
   LiveTvSourceConfigSchema,
   LIVE_TV_CATALOG_PAGE_SIZE,
-  trimSourceCache,
+  parsedSourceCache,
 } from '../live-tv/shared.js';
 import {
   bareChannelPreview,
   channelGenreCatalogExtra,
   channelGenres,
 } from '../live-tv/epg.js';
-import { parseM3u, parseM3uEpgUrls, type M3uEntry } from './parser.js';
+import { parseM3uAsync, parseM3uEpgUrls, type M3uEntry } from './parser.js';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { normalizeChannelGroup } from '../../utils/channelName.js';
-import { APIError, ErrorCode } from '../../utils/constants.js';
 import { compareChannelOrder } from '../../main/channelMappings.js';
 
-const SOURCE_CACHE_TTL_MS = 300_000;
 type M3uData = {
   epgUrls: string[];
   catalog: MetaPreview[];
@@ -31,22 +29,13 @@ type M3uData = {
   genreExtra: ReturnType<typeof channelGenreCatalogExtra>;
 };
 // Like XMLTV, keep parsed sources read-only in process; clone only returned pages.
-const parsedSources = new Map<
-  string,
-  { data: M3uData; expiresAt: number; sourceBytes: number }
->();
-const inflightSources = new Map<string, Promise<M3uData>>();
+const parsedSources = parsedSourceCache<M3uData>();
+export const clearM3uSourceCache = parsedSources.clear;
 
-export function clearM3uSourceCache(sourceUrl?: string) {
-  if (sourceUrl) {
-    parsedSources.delete(sourceUrl);
-    return;
-  }
-  parsedSources.clear();
-  inflightSources.clear();
-}
-
-function prepareM3u(entries: M3uEntry[], epgUrls: string[]): M3uData {
+async function prepareM3u(
+  entries: M3uEntry[],
+  epgUrls: string[]
+): Promise<M3uData> {
   const entriesByChannelId = new Map<string, M3uEntry[]>();
   for (const entry of entries) {
     const key = entry.channelId.trim().toLowerCase();
@@ -54,12 +43,13 @@ function prepareM3u(entries: M3uEntry[], epgUrls: string[]): M3uData {
     group.push(entry);
     entriesByChannelId.set(key, group);
   }
-  const catalog = [
-    ...new Map(
-      entries.map((entry) => [entry.channelId.toLowerCase(), entry])
-    ).values(),
-  ]
-    .map((entry) =>
+  const catalog: MetaPreview[] = [];
+  const channels = new Map<string, M3uEntry>();
+  for (const entry of entries)
+    channels.set(entry.channelId.toLowerCase(), entry);
+  for (const entry of channels.values()) {
+    if (catalog.length && catalog.length % 2048 === 0) await yieldToRequests();
+    catalog.push(
       bareChannelPreview({
         id: encodeChannelId(entry.channelId),
         name: entry.name,
@@ -70,8 +60,9 @@ function prepareM3u(entries: M3uEntry[], epgUrls: string[]): M3uData {
         genres: channelGenres(entry.group),
         channelNumber: entry.channelNumber,
       })
-    )
-    .sort(compareChannelOrder);
+    );
+  }
+  catalog.sort(compareChannelOrder);
   const catalogByGenre = new Map<string | undefined, MetaPreview[]>();
   for (const item of catalog) {
     const genre = item.genres?.[0];
@@ -88,31 +79,24 @@ function prepareM3u(entries: M3uEntry[], epgUrls: string[]): M3uData {
   };
 }
 
-export async function loadM3u(config: LiveTvSourceConfig): Promise<M3uData> {
-  trimSourceCache(parsedSources);
-  const cacheKey = config.sourceUrl;
-  const cached = parsedSources.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return cached.data;
-  if (cached) parsedSources.delete(cacheKey);
-  const pending = inflightSources.get(cacheKey);
-  if (pending) return pending;
-  const load = (async () => {
-    const text = await fetchSourceText(config);
-    const data = prepareM3u(parseM3u(text), parseM3uEpgUrls(text));
-    parsedSources.set(cacheKey, {
-      data,
-      expiresAt: Date.now() + SOURCE_CACHE_TTL_MS,
-      sourceBytes: Buffer.byteLength(text),
-    });
-    trimSourceCache(parsedSources);
-    return data;
-  })();
-  inflightSources.set(cacheKey, load);
-  try {
-    return await load;
-  } finally {
-    inflightSources.delete(cacheKey);
-  }
+export async function loadM3u(
+  config: LiveTvSourceConfig,
+  metadataOnly = false
+): Promise<M3uData> {
+  return parsedSources.load(
+    config,
+    'm3u',
+    async (text) => {
+      const entries = await parseM3uAsync(text);
+      if (
+        !entries.length &&
+        (!/^[^\S\r\n]*#EXTM3U(?:\s|$)/im.test(text) || /#EXTINF:/i.test(text))
+      )
+        throw new Error('Invalid or incomplete M3U playlist');
+      return prepareM3u(entries, parseM3uEpgUrls(text));
+    },
+    metadataOnly ? (data) => data.catalog.length > 0 : undefined
+  );
 }
 
 async function mapStream(entry: M3uEntry): Promise<Stream> {
@@ -147,7 +131,9 @@ export class M3uAddon {
   async getManifest(): Promise<Manifest> {
     let genreExtra = channelGenreCatalogExtra();
     try {
-      genreExtra = structuredClone((await loadM3u(this.config)).genreExtra);
+      genreExtra = structuredClone(
+        (await loadM3u(this.config, true)).genreExtra
+      );
     } catch {
       genreExtra = channelGenreCatalogExtra();
     }
@@ -178,7 +164,7 @@ export class M3uAddon {
   }
 
   async getCatalog(skip = 0, genre?: string): Promise<MetaPreview[]> {
-    const data = await loadM3u(this.config);
+    const data = await loadM3u(this.config, true);
     const catalog = genre
       ? (data.catalogByGenre.get(normalizeChannelGroup(genre)) ?? [])
       : data.catalog;
@@ -189,15 +175,11 @@ export class M3uAddon {
 
   async getMeta(id: string): Promise<Meta> {
     const channelId = decodeChannelId(id);
-    const entry = (await loadM3u(this.config)).entriesByChannelId.get(
+    const entry = (await loadM3u(this.config, true)).entriesByChannelId.get(
       channelId
     )?.[0];
     if (!entry)
-      throw new APIError(
-        ErrorCode.BAD_REQUEST,
-        404,
-        'Channel not found in this playlist'
-      );
+      throw new ChannelNotFoundError('Channel not found in this playlist');
     return {
       id: id.split(':epg:', 1)[0],
       type: TV_TYPE,

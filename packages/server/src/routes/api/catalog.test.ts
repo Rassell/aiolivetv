@@ -27,10 +27,16 @@ const fixture = vi.hoisted(() => {
     initialiseDelayMs: 0,
     initialiseFailure: false,
     slowCatalogMs: 0,
+    scanSignal: undefined as AbortSignal | undefined,
+    additionalSources: 0,
+    active: 0,
+    peak: 0,
     stalledValidation: false,
     sources: [] as Array<{ error?: string; truncated?: boolean }>,
     inventory: new Map<string, { value: unknown; expires: number }>(),
     catalogCalls: 0,
+    inventoryId: undefined as string | undefined,
+    initialized: [] as string[],
     catalogError: '',
     errorAfterFirstPage: false,
     m3uConfig: undefined as unknown,
@@ -61,12 +67,12 @@ vi.mock('@aiolivetv/core', async () => {
     {
       instanceId: 'guide',
       name: 'Guide',
-      preset: { type: 'xmltv' },
+      preset: { type: 'xmltv', id: 'guide-preset' },
     },
     {
       instanceId: 'streams',
       name: 'Streams',
-      preset: { type: 'm3u' },
+      preset: { type: 'm3u', id: 'streams-preset' },
     },
   ];
   return {
@@ -144,6 +150,13 @@ vi.mock('@aiolivetv/core', async () => {
           (fixture.hybridGuide && resource === 'stream')
         : resource === 'stream',
     AIOStreams: class {
+      constructor(
+        data: { presets: { instanceId: string }[] },
+        options?: { scanSignal?: AbortSignal }
+      ) {
+        fixture.initialized = data.presets.map((p) => p.instanceId);
+        fixture.scanSignal = options?.scanSignal;
+      }
       async initialise() {
         if (fixture.initialiseDelayMs)
           await new Promise((resolve) =>
@@ -153,7 +166,13 @@ vi.mock('@aiolivetv/core', async () => {
         return this;
       }
       getAddons() {
-        return addons;
+        return [
+          ...addons.filter((a) => fixture.initialized.includes(a.preset.id)),
+          ...Array.from({ length: fixture.additionalSources }, (_, i) => ({
+            ...addons[1],
+            instanceId: `extra-${i}`,
+          })),
+        ];
       }
       getAddon(id: string) {
         return addons.find((addon) => addon.instanceId === id);
@@ -177,6 +196,12 @@ vi.mock('@aiolivetv/core', async () => {
         };
       }
       async getCatalog(_type: string, id: string, extras?: string) {
+        if (fixture.additionalSources) {
+          fixture.peak = Math.max(fixture.peak, ++fixture.active);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          fixture.active--;
+          return { success: true, data: [], errors: [] };
+        }
         fixture.catalogCalls++;
         if (id.startsWith('guide.')) fixture.onGuideCatalog?.();
         if (
@@ -289,13 +314,16 @@ afterEach(async () => {
   fixture.initialiseDelayMs = 0;
   fixture.initialiseFailure = false;
   fixture.slowCatalogMs = 0;
+  fixture.additionalSources = fixture.peak = fixture.active = 0;
   fixture.stalledValidation = false;
   fixture.inventory.clear();
+  fixture.inventoryId = undefined;
   fixture.catalogCalls = 0;
   fixture.catalogError = '';
   fixture.errorAfterFirstPage = false;
   fixture.onGuideCatalog = undefined;
   fixture.hybridGuide = false;
+  fixture.epg = true;
 });
 
 async function scan(
@@ -305,7 +333,12 @@ async function scan(
   expectedStatus = 200,
   sourceConfig = 'default',
   enabled = true,
-  expectHeartbeat = false
+  expectHeartbeat = false,
+  selection?: {
+    refreshPresets: string[];
+    inventoryId?: string;
+    testOnly?: boolean;
+  }
 ) {
   const app = express();
   app.use(express.json());
@@ -324,8 +357,23 @@ async function scan(
       body: JSON.stringify({
         autoMatch,
         alternativesFor,
+        refresh: !!selection,
+        ...selection,
         userData: {
-          presets: [],
+          presets: [
+            {
+              instanceId: 'guide-preset',
+              enabled: true,
+              type: 'xmltv',
+              options: {},
+            },
+            {
+              instanceId: 'streams-preset',
+              enabled: true,
+              type: 'm3u',
+              options: {},
+            },
+          ],
           sourceConfig,
           ...(sourceConfig === 'manual-order'
             ? { channelOrder: ['hbo', 'bbc'] }
@@ -378,6 +426,10 @@ async function scan(
       'no-store, no-transform'
     );
   }
+  if (expectedStatus === 409 || expectedStatus === 400) {
+    expect(JSON.parse(text).success).toBe(false);
+    return [];
+  }
   if (fixture.stalledValidation || fixture.initialiseFailure) {
     expect(JSON.parse(text)).toMatchObject({
       success: false,
@@ -391,7 +443,11 @@ async function scan(
   }
   const body = JSON.parse(text) as {
     data: {
-      scan: { truncated: boolean; matchingTruncated: boolean };
+      scan: {
+        truncated: boolean;
+        matchingTruncated: boolean;
+        inventoryId?: string;
+      };
       sources: Array<{ error?: string; truncated?: boolean }>;
       channels: Array<{
         id: string;
@@ -400,7 +456,11 @@ async function scan(
         group?: string;
         sourceGroup?: string;
         enabled: boolean;
-        mappings: Array<{ channelId: string; confidence: number }>;
+        mappings: Array<{
+          channelId: string;
+          confidence: number;
+          matchReasons?: string[];
+        }>;
         availableStreamSources: Array<{
           channelId: string;
           confidence: number;
@@ -409,12 +469,133 @@ async function scan(
     };
   };
   fixture.truncated = body.data.scan.truncated;
+  if (body.data.scan.inventoryId)
+    fixture.inventoryId = body.data.scan.inventoryId;
   fixture.matchingTruncated = body.data.scan.matchingTruncated;
   fixture.sources = body.data.sources;
   return body.data.channels;
 }
 
 describe('Channels prepared matching', () => {
+  const refresh = (
+    preset: string,
+    status = 200,
+    config = 'default',
+    testOnly = false
+  ) =>
+    scan(true, false, undefined, status, config, false, false, {
+      refreshPresets: [preset],
+      inventoryId: fixture.inventoryId,
+      testOnly,
+    });
+
+  it('refreshes only the selected preset and applies current draft edits to reused candidates', async () => {
+    await scan(true);
+    const calls = fixture.catalogCalls;
+    const channels = await refresh('streams-preset');
+    expect(fixture.initialized).toEqual(['streams-preset']);
+    expect(fixture.catalogCalls).toBe(calls + 1);
+    expect(channels.find((c) => c.id === 'bbc')?.enabled).toBe(false);
+    expect(fixture.sources).toContainEqual(
+      expect.objectContaining({
+        instanceId: 'guide',
+        cached: true,
+        channelCount: 2,
+      })
+    );
+  });
+
+  it('tests in isolation without replacing the current inventory', async () => {
+    await scan(false);
+    const id = fixture.inventoryId;
+    expect(await refresh('guide-preset', 200, 'default', true)).toEqual([]);
+    expect(fixture.sources).toHaveLength(1);
+    expect(fixture.inventoryId).toBe(id);
+    await refresh('streams-preset');
+    expect(fixture.inventoryId).not.toBe(id);
+  });
+
+  it('rejects unknown, changed and expired selections without rescanning other sources', async () => {
+    await scan(false);
+    const calls = fixture.catalogCalls;
+    await refresh('missing', 409);
+    await refresh('guide-preset', 409, 'changed');
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300001);
+    await refresh('guide-preset', 409);
+    expect(fixture.catalogCalls).toBe(calls);
+  });
+
+  it('rejects an old tab after another scan replaces the inventory', async () => {
+    await scan(false);
+    const stale = fixture.inventoryId;
+    await refresh('guide-preset');
+    const calls = fixture.catalogCalls;
+    await scan(false, false, undefined, 409, 'default', true, false, {
+      refreshPresets: ['streams-preset'],
+      inventoryId: stale,
+    });
+    expect(fixture.catalogCalls).toBe(calls);
+  });
+
+  it.each([
+    ['429 - Too Many Requests', 'rate_limit'],
+    ['DNS resolution failed', 'dns'],
+    ['TLS certificate expired', 'tls'],
+    ['Blocked IP address', 'network'],
+    ['Invalid URL', 'url'],
+    ['Malformed XML', 'format'],
+  ])('classifies %s on an isolated source test', async (message, issue) => {
+    fixture.catalogError = message;
+    await refresh('streams-preset', 200, 'default', true);
+    expect(fixture.sources).toMatchObject([
+      { ok: false, stage: 'catalog', issue },
+    ]);
+  });
+
+  it('reports a guide without programmes without marking a stream-only playlist as missing EPG', async () => {
+    fixture.epg = false;
+    await scan(false);
+    expect(fixture.sources).toContainEqual(
+      expect.objectContaining({ instanceId: 'guide', issue: 'no_epg' })
+    );
+    expect(fixture.sources).not.toContainEqual(
+      expect.objectContaining({ instanceId: 'streams', issue: 'no_epg' })
+    );
+  });
+
+  it('keeps prior metadata after timeout, clears it on denial and recovers without touching other presets', async () => {
+    await scan(true);
+    fixture.catalogError = 'Request timed out';
+    await refresh('guide-preset');
+    expect(fixture.sources).toContainEqual(
+      expect.objectContaining({
+        instanceId: 'guide',
+        ok: false,
+        cached: true,
+        issue: 'timeout',
+        channelCount: 2,
+      })
+    );
+    fixture.catalogError = '403 - Forbidden';
+    await refresh('guide-preset');
+    expect(fixture.sources).toContainEqual(
+      expect.objectContaining({
+        instanceId: 'guide',
+        ok: false,
+        issue: 'credentials',
+        channelCount: 0,
+      })
+    );
+    fixture.catalogError = '';
+    await refresh('guide-preset');
+    expect(fixture.sources).toContainEqual(
+      expect.objectContaining({
+        instanceId: 'guide',
+        ok: true,
+        channelCount: 2,
+      })
+    );
+  });
   it('takes channel groups only from the catalog when linking streams', async () => {
     const channels = await scan(true);
     const bbc = channels.find((channel) => channel.id === 'bbc')!;
@@ -551,6 +732,13 @@ describe('Channels prepared matching', () => {
       canStream: true,
       url: 'https://example.com/live.m3u8',
     });
+  });
+
+  it('bounds simultaneous inventory downloads across many sources', async () => {
+    fixture.additionalSources = 12;
+    await scan(false);
+    expect(fixture.peak).toBe(4);
+    expect(fixture.sources).toHaveLength(14);
   });
 
   it('keeps slow scans alive and returns valid JSON after heartbeats', async () => {
@@ -697,6 +885,7 @@ describe('Channels prepared matching', () => {
     fixture.initialiseDelayMs = 70;
     fixture.slowCatalogMs = 70;
     const channels = await scan(false);
+    expect(fixture.scanSignal?.aborted).toBe(true);
     expect(channels.map((channel) => channel.id)).toEqual(['bbc', 'hbo']);
     expect(fixture.truncated).toBe(true);
   });
@@ -797,6 +986,18 @@ describe('Channels prepared matching', () => {
       expect.objectContaining({ channelId: 'hbo-stream', confidence: 1 }),
     ]);
     expect(prepareChannelMatchCandidate).toHaveBeenCalledTimes(5);
+  });
+
+  it('explains each automatic binding with the reasons that matched it', async () => {
+    fixture.epg = true;
+    const channels = await scan(true);
+    expect(channels[0].mappings[0]).toMatchObject({
+      channelId: 'bbc-stream',
+      matchReasons: expect.arrayContaining(['Matching channel ID']),
+    });
+    expect(channels[0].mappings[0].matchReasons).not.toContain(
+      'Different countries'
+    );
   });
 
   it('lists all unlinked stream channels for manual selection without scoring, including rejected suggestions', async () => {

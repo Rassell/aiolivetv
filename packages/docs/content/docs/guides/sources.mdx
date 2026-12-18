@@ -205,4 +205,12 @@ Automatic matching only applies at **high confidence** (≥ 0.9), in this order:
 
 Partial name hits stay as **suggestions** on the [Channels](/guides/channels) page. You can always override with a manual mapping.
 
+Every automatic or suggested match records the reasons behind its score, so the
+mapping dialog can show **Matching channel ID**, **Normalized channel name**,
+**Channel alias**, **Same country**, **Same language**, **Shared category** or
+**Same logo**. Country metadata also acts as a guard: two sources with different
+countries are never merged, even when the names are identical (`BBC News` US vs
+GB). `uk` and `gb` are treated as the same country because IPTV-org and common
+guides disagree on the code.
+
 Resolution, language and codec suffixes (`HD`, `FHD`, `H265`, …) are stripped when comparing names so `AMC FHD` can bind to `AMC`.

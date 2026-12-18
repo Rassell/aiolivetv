@@ -9,6 +9,9 @@ import type {
 import { SqlFragment } from '../sql.js';
 import { DbError, classifyPgError } from '../errors.js';
 import { postgresPoolConfig } from './postgres-pool.js';
+import { createLogger } from '../../logging/logger.js';
+
+const logger = createLogger('postgres');
 
 /**
  * Postgres `NOW() - amount * INTERVAL '1 unit'`. The unit is from a
@@ -74,13 +77,84 @@ export class PostgresDriver implements DbDriver {
 
   constructor(connectionString: string) {
     this.pool = new Pool(postgresPoolConfig(connectionString));
-    // surface but don't crash on idle-client errors
-    this.pool.on('error', () => {});
+    this.pool.on('error', (error) => {
+      logger.warn(
+        { ...this.poolStats(), kind: classifyPgError(error) },
+        'postgres idle connection error'
+      );
+    });
   }
+
+  private poolStats() {
+    const { totalCount, idleCount, waitingCount } = this.pool;
+    return {
+      totalCount,
+      idleCount,
+      waitingCount,
+      activeCount: totalCount - idleCount,
+    };
+  }
+
+  private async acquire() {
+    const start = performance.now();
+    try {
+      const client = await this.pool.connect();
+      // pg removes its idle error listener while a client is checked out.
+      client.on('error', this.onClientError);
+      logger.debug(
+        { ...this.poolStats(), acquireMs: performance.now() - start },
+        'postgres acquired'
+      );
+      return client;
+    } catch (err) {
+      const kind = classifyPgError(err);
+      logger.warn(
+        { ...this.poolStats(), kind, acquireMs: performance.now() - start },
+        'postgres acquisition failed'
+      );
+      throw new DbError(kind, 'Postgres acquisition failed', err);
+    }
+  }
+
+  private readonly onClientError = (error: Error) => {
+    logger.warn(
+      { ...this.poolStats(), kind: classifyPgError(error) },
+      'postgres client connection error'
+    );
+  };
+
+  private release(client: PoolClient, discard: boolean) {
+    client.off('error', this.onClientError);
+    client.release(discard);
+  }
+
+  private readonly executor: PgExecutor = {
+    query: async (text, params) => {
+      const client = await this.acquire();
+      const start = performance.now();
+      let discard = false;
+      try {
+        return await client.query(text, params);
+      } catch (error) {
+        discard = true;
+        logger.warn(
+          { ...this.poolStats(), kind: classifyPgError(error) },
+          'postgres query failed'
+        );
+        throw error;
+      } finally {
+        this.release(client, discard);
+        logger.debug(
+          { queryMs: performance.now() - start },
+          'postgres query finished'
+        );
+      }
+    },
+  };
 
   async exec(s: SqlInput, params?: readonly unknown[]): Promise<ExecResult> {
     const { text, params: p } = normalize(s, params);
-    const r = await runQuery<Row>(this.pool, text, p);
+    const r = await runQuery<Row>(this.executor, text, p);
     return { rowCount: r.rowCount };
   }
 
@@ -90,7 +164,12 @@ export class PostgresDriver implements DbDriver {
   ): Promise<T[]> {
     const { text, params: p } = normalize(s, params);
     // Only retry reads outside transactions; replaying writes can duplicate data.
-    const r = await runQuery<T>(this.pool, text, p, /^\s*SELECT\b/i.test(text));
+    const r = await runQuery<T>(
+      this.executor,
+      text,
+      p,
+      /^\s*SELECT\b/i.test(text)
+    );
     return r.rows;
   }
 
@@ -116,7 +195,8 @@ export class PostgresDriver implements DbDriver {
   }
 
   async tx<T>(fn: (tx: DbDriver) => Promise<T>): Promise<T> {
-    const client = await this.pool.connect();
+    const client = await this.acquire();
+    let discard = false;
     try {
       await client.query('BEGIN');
       const txDriver = new PostgresTxDriver(client);
@@ -127,11 +207,11 @@ export class PostgresDriver implements DbDriver {
       try {
         await client.query('ROLLBACK');
       } catch {
-        // rollback failure is informational; original error wins
+        discard = true;
       }
       throw e;
     } finally {
-      client.release();
+      this.release(client, discard);
     }
   }
 

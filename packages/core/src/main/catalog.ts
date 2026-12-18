@@ -40,7 +40,10 @@ import {
   isLiveTvMergedCatalogId,
   isMergedCatalogId,
 } from './liveTvMergedCatalog.js';
-import { LIVE_TV_CATALOG_PAGE_SIZE } from '../builtins/live-tv/epg.js';
+import {
+  LIVE_TV_CATALOG_PAGE_SIZE,
+  combineChannelSchedules,
+} from '../builtins/live-tv/epg.js';
 import { config as appConfig } from '../config/index.js';
 import { addonProvidesNativeEpg } from './epgProvider.js';
 import { isSportsCatalogId } from '../utils/identity.js';
@@ -67,14 +70,20 @@ export async function applyPreferredChannelGuides(
         (mapping) =>
           mapping.epgSource && items.some((item) => item.id === mapping.id)
       )
-      .map((mapping) => [mapping.id, mapping.epgSource!])
+      .map((mapping) => [mapping.id, mapping])
   );
   if (!selected.size) return { items, cacheable: true };
+  const selectedSources = [...selected.values()].flatMap((mapping) => [
+    mapping.epgSource!,
+    ...(mapping.epgMode && mapping.epgMode !== 'strict'
+      ? (mapping.epgFallbackSources ?? [])
+      : []),
+  ]);
   const guides = new Map<string, Meta>();
   let cacheable = true;
   const deadline = Date.now() + appConfig.resources.timeouts.catalog;
   await Promise.all(
-    [...new Set([...selected.values()].map((source) => source.addonId))].map(
+    [...new Set(selectedSources.map((source) => source.addonId))].map(
       async (addonId) => {
         const addon = ctx.addons.find(
           (candidate) => candidate.instanceId === addonId
@@ -89,7 +98,7 @@ export async function applyPreferredChannelGuides(
           return;
         }
         const targetIds = new Set(
-          [...selected.values()]
+          selectedSources
             .filter((source) => source.addonId === addonId)
             .map((source) => source.channelId)
         );
@@ -128,10 +137,19 @@ export async function applyPreferredChannelGuides(
   return {
     cacheable,
     items: items.map((item) => {
-      const source = selected.get(item.id);
-      if (!source) return item;
-      const guide = guides.get(`${source.addonId}\0${source.channelId}`);
-      const videos = (guide?.videos ?? []).map((video) => ({
+      const mapping = selected.get(item.id);
+      if (!mapping) return item;
+      const sources = [
+        mapping.epgSource!,
+        ...(mapping.epgFallbackSources ?? []),
+      ];
+      const videos = combineChannelSchedules(
+        sources.map(
+          (source) =>
+            guides.get(`${source.addonId}\0${source.channelId}`)?.videos
+        ),
+        mapping.epgMode
+      ).map((video) => ({
         ...video,
         id:
           typeof video.startTime === 'string'
@@ -222,7 +240,9 @@ async function fetchSelectedGuidePages(
     ),
     cacheable:
       inventory.cacheable !== false &&
-      results.every((result) => result.success),
+      results.every(
+        (result) => result.success && !('error' in result && result.error)
+      ),
   };
 }
 
@@ -314,7 +334,10 @@ export async function fetchRawCatalogItems(
       actualType,
       catalogId,
       extrasString,
-      { bypassCache: ctx.options?.bypassCatalogCache }
+      {
+        bypassCache: ctx.options?.bypassCatalogCache,
+        signal: ctx.options?.scanSignal,
+      }
     );
     logger.debug(
       {
@@ -326,10 +349,20 @@ export async function fetchRawCatalogItems(
       },
       'received catalog'
     );
-    if (catalog.metasDetailed) {
-      return { success: true, items: [], metasDetailed: catalog.metasDetailed };
-    }
-    return { success: true, items: catalog.metas ?? [] };
+    const partial = catalog.cacheMaxAge === 0 && addon.preset.type === 'xtream';
+    return {
+      success: true,
+      items: catalog.metasDetailed ? [] : (catalog.metas ?? []),
+      metasDetailed: catalog.metasDetailed,
+      ...(partial
+        ? {
+            error: {
+              title: 'Partial Xtream catalog',
+              description: 'Some Xtream categories could not be loaded.',
+            },
+          }
+        : {}),
+    };
   } catch (error) {
     return {
       success: false,
@@ -412,6 +445,7 @@ async function fetchAllLiveCatalogPages(
       if (page === 1) return result;
       break;
     }
+    firstError ??= result.error;
     const batch = result.metasDetailed?.length
       ? result.metasDetailed
       : result.items;
@@ -795,6 +829,7 @@ export async function getMergedCatalog(
   const configHash = getSimpleTextHash(
     JSON.stringify({
       catalogIds: mergedCatalog.catalogIds,
+      channelIds: mergedCatalog.channelIds,
       deduplicationMethods: mergedCatalog.deduplicationMethods,
       mergeMethod: mergedCatalog.mergeMethod,
       ...(isLiveMerged
@@ -1119,7 +1154,9 @@ export async function getMergedCatalog(
         fetched: result.metasDetailed?.length || result.items.length,
         success: true,
         skipped: false,
-        cacheable: !('cacheable' in result) || result.cacheable !== false,
+        cacheable:
+          !result.error &&
+          (!('cacheable' in result) || result.cacheable !== false),
         error: result.error,
       };
     }
@@ -1222,6 +1259,13 @@ export async function getMergedCatalog(
       !modification?.shuffle && !modification?.reverse,
       isLiveTvMergedCatalogId(id)
     );
+    if (mergedCatalog.channelIds) {
+      const byId = new Map(allItems.map((item) => [item.id, item]));
+      allItems = [...new Set(mergedCatalog.channelIds)].flatMap((channelId) => {
+        const item = byId.get(channelId);
+        return item ? [item] : [];
+      });
+    }
     if (isLiveMerged) {
       const catalog = {
         success: true,
@@ -1329,7 +1373,7 @@ export async function getCatalog(
         ),
         parsedExtras.genre
       ),
-      errors: [],
+      errors: result.error ? [result.error] : [],
     };
   }
 
@@ -1381,6 +1425,6 @@ export async function getCatalog(
             !modification?.shuffle && !modification?.reverse
           )
         : catalog,
-    errors: [],
+    errors: result.error ? [result.error] : [],
   };
 }

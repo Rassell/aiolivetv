@@ -78,6 +78,10 @@ const JSON_BODY_LIMIT = '5mb';
 export const frontendRoot = path.join(__dirname, '../../frontend/dist');
 export const staticRoot = path.join(__dirname, './static');
 
+app.get('/healthz', (_req, res) => {
+  res.set('Cache-Control', 'no-store').status(200).send('OK');
+});
+
 app.use(ipMiddleware);
 app.use(loggerMiddleware);
 app.use(requestBoundaryMiddleware);

@@ -1,5 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDriver } from './connect.js';
+
+vi.mock('../logging/logger.js', () => ({
+  createLogger: () => ({ debug: vi.fn(), warn: vi.fn() }),
+}));
 
 const ORIGINAL_VERCEL = process.env.VERCEL;
 

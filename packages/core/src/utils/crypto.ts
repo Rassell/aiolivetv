@@ -4,16 +4,18 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
-  pbkdf2Sync,
+  pbkdf2,
   randomUUID,
 } from 'crypto';
 import { genSalt, hash, compare } from 'bcrypt';
+import { promisify } from 'node:util';
 import { deflateSync, inflateSync } from 'zlib';
 import { createLogger } from '../logging/logger.js';
 import { fromUrlSafeBase64, toUrlSafeBase64 } from './general.js';
 const logger = createLogger('crypto');
 
 const saltRounds = 10;
+const deriveAsync = promisify(pbkdf2);
 
 export const compressData = (data: string): Buffer => {
   return deflateSync(Buffer.from(data, 'utf-8'), {
@@ -120,25 +122,32 @@ export function decryptString(data: string, secretKey?: Buffer): Response {
   if (!secretKey) {
     secretKey = Buffer.from(appConfig.bootstrap.secretKey, 'hex');
   }
+  let stage = 'crypto_invalid_format';
   try {
-    if (!isEncrypted(data)) {
-      throw new Error('The data was not in an expected encrypted format');
-    }
     const json = JSON.parse(fromUrlSafeBase64(data));
+    if (!['aioEncrypt', 'a'].includes(json.type || json.t)) throw new Error();
     const iv = Buffer.from(json.iv || json.i, 'base64');
     const encrypted = Buffer.from(json.encrypted || json.e, 'base64');
+    if (iv.length !== 16 || !encrypted.length || encrypted.length % 16 !== 0) {
+      throw new Error();
+    }
+    stage = 'crypto_decryption_failed';
     const decrypted = decryptData(secretKey, encrypted, iv);
+    stage = 'crypto_decompression_failed';
     const decompressed = decompressData(decrypted);
     return {
       success: true,
       data: decompressed,
       error: null,
     };
-  } catch (error: any) {
-    logger.error(`Failed to decrypt data: ${error.message}`);
+  } catch {
+    logger.warn({ reason: stage }, 'Failed to decrypt data');
     return {
       success: false,
-      error: error.message,
+      error:
+        stage === 'crypto_invalid_format'
+          ? 'Invalid encrypted format'
+          : 'Failed to decrypt data',
       data: null,
     };
   }
@@ -180,8 +189,10 @@ export async function deriveKey(
   password: string,
   salt?: string
 ): Promise<{ key: Buffer; salt: string }> {
-  salt = salt || (await genSalt(saltRounds));
-  const key = pbkdf2Sync(
+  // New salts must be hex. Preserve the exact legacy decoding on reads so
+  // old configurations can still be opened and re-keyed on password change.
+  salt ??= randomBytes(16).toString('hex');
+  const key = await deriveAsync(
     Buffer.from(password, 'utf-8'),
     Buffer.from(salt, 'hex'),
     100000,

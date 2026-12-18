@@ -12,7 +12,9 @@ import {
 import { SearchIcon } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { PageControls } from '@/components/shared/page-controls';
+import { PRODUCT_DOCS_URL } from '@/constants/branding';
 import { PageWrapper } from '@/components/shared/page-wrapper';
+import { MergedCatalogsCard } from '../addons/_components/merged-catalogs';
 import { SettingsCard } from '@/components/shared/settings-card';
 import {
   ConfirmationDialog,
@@ -70,6 +72,8 @@ import {
   resolveChannelGroup,
   parseStreamSourceKey,
   compareChannelScans,
+  channelDiagnosticReport,
+  sourceActions,
   matchesChannelFilters,
 } from './utils';
 
@@ -131,6 +135,15 @@ export function ChannelsMenu() {
   const queryKey = queryOptions.queryKey;
   const query = useQuery(queryOptions);
   const [refreshError, setRefreshError] = React.useState<string | null>(null);
+  const [sourceTest, setSourceTest] = React.useState<ChannelsResponse>();
+  const [copyStatus, setCopyStatus] = React.useState('');
+  const activeScan = React.useRef<AbortController | null>(null);
+  React.useEffect(() => {
+    setSourceTest(undefined);
+    setRefreshError(null);
+    setScanChanges(null);
+    return () => activeScan.current?.abort();
+  }, [channelsConfigKey]);
   const channelsResponse = React.useMemo(
     () => asChannelsResponse(query.data),
     [query.data]
@@ -264,8 +277,12 @@ export function ChannelsMenu() {
   );
 
   const refreshStreamMappings = React.useCallback(
-    async (reset = false) => {
+    async (reset = false, refreshPresets?: string[], testOnly = false) => {
+      if (activeScan.current) return;
+      const controller = new AbortController();
+      activeScan.current = controller;
       setIsMatchingStreams(true);
+      setSourceTest(undefined);
       setRefreshError(null);
       try {
         await queryClient.cancelQueries({ queryKey });
@@ -280,13 +297,25 @@ export function ChannelsMenu() {
             }
           : current;
         const data = await fetchChannels(draft, {
-          autoMatch: true,
+          autoMatch: !testOnly,
           refresh: true,
+          refreshPresets,
+          inventoryId:
+            refreshPresets && !testOnly
+              ? previous?.scan?.inventoryId
+              : undefined,
+          testOnly,
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) return;
         if (userDataRef.current !== current) {
           throw new Error(
             'Configuration changed during the scan. Refresh again to apply the latest draft.'
           );
+        }
+        if (testOnly) {
+          setSourceTest(data);
+          return;
         }
         if (previous) setScanChanges(compareChannelScans(previous, data));
         if (reset) {
@@ -312,11 +341,13 @@ export function ChannelsMenu() {
           queryKey: ['channel-alternatives'],
         });
       } catch (error) {
+        if (controller.signal.aborted) return;
         // Keep the channels already on screen; just say why the refresh failed.
         setRefreshError(
           error instanceof Error ? error.message : 'Channel refresh failed'
         );
       } finally {
+        activeScan.current = null;
         setIsMatchingStreams(false);
       }
     },
@@ -329,6 +360,15 @@ export function ChannelsMenu() {
       'Clear automatic mappings (including accepted suggestions) and previous rejections, then run matching again. Manual links, manual streams, channel customizations and removed channels are preserved. Changes stay in your draft until you click Save.',
     actionText: 'Clear and rematch',
     onConfirm: () => void refreshStreamMappings(true),
+  });
+  const failedPresets = [
+    ...new Set(sourceProblems.flatMap((s) => (s.presetId ? [s.presetId] : []))),
+  ];
+  const retryFailed = useConfirmationDialog({
+    title: 'Refresh failed sources?',
+    description: `Refresh ${failedPresets.length} configured source(s): ${sourceProblems.map((s) => s.name).join(', ')}. Other sources reuse their inventory. Matching runs against your current draft.`,
+    actionText: 'Refresh failed',
+    onConfirm: () => void refreshStreamMappings(false, failedPresets),
   });
 
   const setChannels = (
@@ -681,7 +721,9 @@ export function ChannelsMenu() {
     name: string,
     poster: string,
     group: string,
-    epgSource?: ChannelInfo['epgSource']
+    epgSource?: ChannelInfo['epgSource'],
+    epgMode?: ChannelInfo['epgMode'],
+    epgFallbackSources?: ChannelInfo['epgFallbackSources']
   ) => {
     setCustomizedIds((current) => new Set(current).add(channelId));
     updateChannel(
@@ -692,6 +734,8 @@ export function ChannelsMenu() {
         poster: poster || null,
         group: normalizeChannelGroup(group) || channel.sourceGroup,
         epgSource,
+        epgMode,
+        epgFallbackSources,
       }),
       [channelId]
     );
@@ -942,8 +986,17 @@ export function ChannelsMenu() {
     />
   );
 
+  const report = React.useMemo(
+    () => channelDiagnosticReport(sourceTest ?? channelsResponse),
+    [channelsResponse, sourceTest]
+  );
+  const canRefreshSource =
+    !!channelsResponse.scan?.inventoryId &&
+    !isMatchingStreams &&
+    !query.isFetching;
   return (
     <PageWrapper className="space-y-4 p-4 sm:p-8">
+      <MergedCatalogsCard channels={channels} />
       <div className="flex w-full items-center">
         <div>
           <h2>Channels</h2>
@@ -1072,6 +1125,201 @@ export function ChannelsMenu() {
           />
         ) : (
           <>
+            {isMatchingStreams && (
+              <Button
+                size="sm"
+                intent="gray"
+                onClick={() => activeScan.current?.abort()}
+              >
+                Cancel scan
+              </Button>
+            )}
+            {channelsResponse.sources.length > 0 && (
+              <details className="mb-4 rounded-md border px-3 py-2 text-sm">
+                <summary className="cursor-pointer font-medium">
+                  Sources ({channelsResponse.sources.length}) ·{' '}
+                  {sourceProblems.length} failed or incomplete
+                  {channelsResponse.scan &&
+                    ` · ${channelsResponse.scan.durationMs} ms`}
+                </summary>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {failedPresets.length > 0 && (
+                    <Button
+                      size="sm"
+                      intent="primary-subtle"
+                      disabled={!canRefreshSource}
+                      onClick={retryFailed.open}
+                    >
+                      Retry failed ({failedPresets.length})
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    intent="gray"
+                    disabled={isMatchingStreams || query.isFetching}
+                    onClick={() => void refreshStreamMappings()}
+                  >
+                    Refresh all
+                  </Button>
+                  <Modal
+                    title={
+                      sourceTest ? 'Source test report' : 'Channel scan report'
+                    }
+                    description="Review the exact JSON before sharing. Names, URLs, IDs from your configuration, credentials and raw provider messages are excluded."
+                    trigger={
+                      <Button size="sm" intent="gray">
+                        Preview diagnostics
+                      </Button>
+                    }
+                    onOpenChange={() => setCopyStatus('')}
+                  >
+                    <pre className="max-h-80 overflow-auto rounded-md border p-3 text-xs">
+                      {report}
+                    </pre>
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(report);
+                            setCopyStatus('Copied');
+                          } catch {
+                            setCopyStatus(
+                              'Clipboard unavailable. Select the text above or download it.'
+                            );
+                          }
+                        }}
+                      >
+                        Copy report
+                      </Button>
+                      <Button
+                        size="sm"
+                        intent="gray"
+                        onClick={() => {
+                          const link = document.createElement('a');
+                          link.href = URL.createObjectURL(
+                            new Blob([report], { type: 'application/json' })
+                          );
+                          link.download = 'aiolivetv-diagnostics.json';
+                          link.click();
+                          setTimeout(
+                            () => URL.revokeObjectURL(link.href),
+                            1000
+                          );
+                        }}
+                      >
+                        Download JSON
+                      </Button>
+                      <span role="status">{copyStatus}</span>
+                    </div>
+                  </Modal>
+                  <a
+                    className="text-xs underline"
+                    href={`${PRODUCT_DOCS_URL}/troubleshooting#source-diagnostics`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Troubleshooting
+                  </a>
+                </div>
+                <p className="my-2 text-xs text-[--muted]">
+                  Test checks one configured source without replacing channels.
+                  Refresh updates all catalogs from that source and runs
+                  matching again.
+                  {!channelsResponse.scan?.inventoryId &&
+                    ' Selective refresh is unavailable for this inventory. Use Refresh all.'}
+                </p>
+                {sourceTest && (
+                  <div
+                    role="status"
+                    className="mb-2 rounded-md border p-2 text-xs"
+                  >
+                    {sourceTest.sources.length === 0 &&
+                      'No scannable catalogs returned.'}
+                    {sourceTest.sources.map((s) => (
+                      <p key={s.instanceId}>
+                        Test · {s.name}:{' '}
+                        {s.ok && !s.truncated ? 'OK' : 'Failed'} ·{' '}
+                        {s.channelCount} channels · {s.streamCount} streams ·{' '}
+                        {s.durationMs} ms. {s.issue && sourceActions[s.issue]}
+                      </p>
+                    ))}
+                    <Button
+                      size="sm"
+                      intent="gray"
+                      onClick={() => setSourceTest(undefined)}
+                    >
+                      Dismiss test
+                    </Button>
+                  </div>
+                )}
+                {channelsResponse.sources.map((s, index) => (
+                  <div
+                    key={s.instanceId}
+                    className="flex flex-wrap items-center justify-between gap-2 border-t py-3"
+                  >
+                    <div className="min-w-0 flex-1 basis-56 break-words">
+                      <p className="font-medium">
+                        {index + 1}. {s.name} ·{' '}
+                        {s.truncated
+                          ? 'Partial'
+                          : !s.ok
+                            ? 'Failed'
+                            : s.issue === 'no_epg'
+                              ? 'No EPG'
+                              : 'OK'}
+                        {s.cached && ' · Cached inventory'}
+                      </p>
+                      <p className="text-xs text-[--muted]">
+                        {s.channelCount} channels · {s.streamCount} streams
+                        {s.programCount !== undefined &&
+                          ` · ${s.programCount} programmes`}{' '}
+                        · {s.stage} · {s.durationMs} ms
+                      </p>
+                      <p className="text-xs text-[--muted]">
+                        Last successful scan:{' '}
+                        {s.lastSuccessAt
+                          ? new Date(s.lastSuccessAt).toLocaleString()
+                          : 'Not available'}
+                      </p>
+                      {s.issue && (
+                        <p className="text-xs text-amber-400">
+                          {sourceActions[s.issue]}
+                        </p>
+                      )}
+                    </div>
+                    {s.presetId && (
+                      <div className="flex gap-2">
+                        <Button
+                          size="sm"
+                          intent="gray"
+                          disabled={isMatchingStreams || query.isFetching}
+                          onClick={() =>
+                            void refreshStreamMappings(
+                              false,
+                              [s.presetId!],
+                              true
+                            )
+                          }
+                        >
+                          Test
+                        </Button>
+                        <Button
+                          size="sm"
+                          intent="primary-subtle"
+                          disabled={!canRefreshSource}
+                          onClick={() =>
+                            void refreshStreamMappings(false, [s.presetId!])
+                          }
+                        >
+                          Refresh
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </details>
+            )}
             {channels.length > 0 ? (
               <div className="mb-4">
                 <NeedsReviewCard
@@ -1351,8 +1599,8 @@ export function ChannelsMenu() {
                       {missing > 0
                         ? ` — ${missing} mapped stream${missing === 1 ? '' : 's'} unavailable`
                         : ''}
-                      {source.error || source.truncated
-                        ? `: ${source.error ?? 'stopped early'}`
+                      {source.issue || source.truncated
+                        ? `: ${source.issue ? sourceActions[source.issue] : 'stopped early'}`
                         : ''}
                     </p>
                   );
@@ -1422,6 +1670,7 @@ export function ChannelsMenu() {
       </SettingsCard>
 
       <ConfirmationDialog {...resetMappingsConfirm} />
+      <ConfirmationDialog {...retryFailed} />
       <ChannelMappingModal
         channel={mappingChannel}
         loadingSources={alternativesQuery.isFetching}

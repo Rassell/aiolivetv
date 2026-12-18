@@ -24,6 +24,7 @@ import {
   isEphemeralRuntime,
   isRedirectStatus,
   MAX_SSRF_REDIRECTS,
+  publicHttpAgent,
   resolveExportStream,
   resolveExportToken,
   rewriteHlsPlaylist,
@@ -140,6 +141,7 @@ async function proxyStream(
       if (!appConfig.bootstrap.allowPrivateUrls)
         await assertSafeOutboundUrl(url);
       const upstream = await undiciRequest(url, {
+        dispatcher: appConfig.bootstrap.allowPrivateUrls ? undefined : publicHttpAgent,
         method: 'GET',
         headers: {
           'User-Agent': appConfig.http.defaultUserAgent,
@@ -251,7 +253,8 @@ router.get('/:token/segment/:payload', async (req, res, next) => {
   try {
     assertExportEnabled();
     const token = String(req.params.token);
-    await loadUserFromExportToken(token);
+    const { uuid, password } = await resolveExportToken(token);
+    await UserRepository.verifySegmentUser(uuid, password);
     const decrypted = decryptString(String(req.params.payload));
     let parsed: z.infer<typeof SegmentSchema>;
     try {

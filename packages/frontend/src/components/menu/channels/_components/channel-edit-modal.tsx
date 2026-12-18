@@ -24,7 +24,9 @@ type ChannelEditModalProps = {
     name: string,
     poster: string,
     group: string,
-    epgSource?: ChannelInfo['epgSource']
+    epgSource?: ChannelInfo['epgSource'],
+    epgMode?: ChannelInfo['epgMode'],
+    epgFallbackSources?: ChannelInfo['epgFallbackSources']
   ) => void;
 };
 
@@ -42,12 +44,21 @@ export function ChannelEditModal({
   const [poster, setPoster] = React.useState('');
   const [group, setGroup] = React.useState('');
   const [epgSource, setEpgSource] = React.useState('');
+  const [epgMode, setEpgMode] =
+    React.useState<NonNullable<ChannelInfo['epgMode']>>('strict');
+  const [fallbacks, setFallbacks] = React.useState<string[]>([]);
 
   React.useEffect(() => {
     if (!channel) return;
     setName(channel.name);
     setPoster(channel.poster ?? '');
     setGroup(channel.group ?? '');
+    setEpgMode(channel.epgMode ?? 'strict');
+    setFallbacks(
+      (channel.epgFallbackSources ?? []).map((source) =>
+        streamSourceKey(source.addonId, source.channelId)
+      )
+    );
     setEpgSource(
       channel.epgSource
         ? streamSourceKey(
@@ -68,6 +79,17 @@ export function ChannelEditModal({
       normalizeChannelGroup(group) ?? '',
       source
         ? { addonId: source.addonId, channelId: source.streamChannelId }
+        : undefined,
+      source ? epgMode : undefined,
+      source
+        ? fallbacks
+            .filter((key) => key !== epgSource)
+            .flatMap((key) => {
+              const item = parseStreamSourceKey(key);
+              return item
+                ? [{ addonId: item.addonId, channelId: item.streamChannelId }]
+                : [];
+            })
         : undefined
     );
     onOpenChange(false);
@@ -178,11 +200,73 @@ export function ChannelEditModal({
         {epgSourcesError ? (
           <p className="text-sm text-red-400">{epgSourcesError}</p>
         ) : null}
+        {epgSource && (
+          <>
+            <Select
+              label="Guide policy"
+              value={epgMode}
+              onValueChange={(value) => setEpgMode(value as typeof epgMode)}
+              options={[
+                {
+                  value: 'strict',
+                  label: 'Strict — selected guide only (default)',
+                },
+                {
+                  value: 'fallback',
+                  label:
+                    'Fallback — next guide when the selected guide is empty',
+                },
+                {
+                  value: 'merge',
+                  label: 'Fill gaps — preserve preferred programmes',
+                },
+              ]}
+            />
+            {epgMode !== 'strict' && (
+              <Combobox
+                multiple
+                label="Backup guides (up to 3, selection order is priority)"
+                emptyMessage="No backup guides found"
+                value={fallbacks}
+                onValueChange={(value) =>
+                  setFallbacks(
+                    value.filter((key) => key !== epgSource).slice(0, 3)
+                  )
+                }
+                options={[
+                  ...fallbacks
+                    .filter(
+                      (key) =>
+                        !epgSources.some(
+                          (item) =>
+                            streamSourceKey(item.addonId, item.channelId) ===
+                            key
+                        )
+                    )
+                    .map((key) => ({
+                      value: key,
+                      label: 'Saved backup (unavailable)',
+                    })),
+                  ...epgSources
+                    .filter(
+                      (item) =>
+                        streamSourceKey(item.addonId, item.channelId) !==
+                        epgSource
+                    )
+                    .map((item) => ({
+                      value: streamSourceKey(item.addonId, item.channelId),
+                      label: `${item.addonName} — ${item.name}`,
+                    })),
+                ]}
+              />
+            )}
+          </>
+        )}
         <p className="text-xs text-[--muted]">
           A selected guide supplies the schedule. Stream bindings are preserved.
-          Configure stream ordering on Sorting. If it becomes unavailable, the
-          channel has no schedule until the guide recovers or you change this
-          selection.
+          Configure stream ordering on Sorting. Strict mode never substitutes
+          another guide. Backup guides are used only when explicitly selected;
+          gap filling never replaces or clips a preferred programme.
         </p>
         <div className="flex justify-end gap-2">
           <Button intent="primary-outline" onClick={() => onOpenChange(false)}>

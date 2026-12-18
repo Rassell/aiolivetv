@@ -3,6 +3,7 @@
  * Run from repo root: pnpm validate:live-tv
  */
 import { createServer, type Server } from 'node:http';
+import { pbkdf2Sync } from 'node:crypto';
 
 process.env.HTTP_ALLOW_PRIVATE_URLS ??= 'true';
 
@@ -19,6 +20,9 @@ const EPG_START = new Date(Date.now() - 30 * 60 * 1000);
 EPG_START.setUTCMilliseconds(0);
 const EPG_STOP = new Date(EPG_START.getTime() + 2 * 60 * 60 * 1000);
 const EPG_START_ISO = EPG_START.toISOString();
+const LATER_START = new Date(EPG_STOP.getTime() + 60 * 60 * 1000);
+LATER_START.setUTCMilliseconds(0);
+const LATER_STOP = new Date(LATER_START.getTime() + 60 * 60 * 1000);
 
 const sportsLeague = 'International Test Cup';
 const sportsApiKey = 'sports-fixture-key';
@@ -267,6 +271,13 @@ async function startFixtureServer(): Promise<{
       res.writeHead(200, { 'content-type': 'application/xml' });
       res.end(
         `<tv><channel id="bbc.alternate"><display-name>BBC Alternate</display-name></channel>${req.url === '/alternate-guide.xml' ? `<programme channel="bbc.alternate" start="${xmltvTimestamp(EPG_START)}" stop="${xmltvTimestamp(EPG_STOP)}"><title>Alternate programme</title></programme>` : ''}</tv>`
+      );
+      return;
+    }
+    if (req.url === '/later-guide.xml') {
+      res.writeHead(200, { 'content-type': 'application/xml' });
+      res.end(
+        `<tv><channel id="bbc.later"><display-name>BBC Later</display-name></channel><programme channel="bbc.later" start="${xmltvTimestamp(LATER_START)}" stop="${xmltvTimestamp(LATER_STOP)}"><title>Later programme</title></programme></tv>`
       );
       return;
     }
@@ -644,17 +655,26 @@ async function validateWithoutEpg(
   const channels = (await aio.getCatalog(constants.TV_TYPE, catalog.id)).data;
   assert(channels.length === 2, 'expected two M3U channels');
 
-  assert(channels[0].name === 'RTP-1', 'catalog must follow source channel numbers');
+  assert(
+    channels[0].name === 'RTP-1',
+    'catalog must follow source channel numbers'
+  );
   const bbcId = channels[1].id;
   const ordered = await new AIOStreams({
     ...userData,
     channelOrder: [bbcId, channels[0].id],
   }).initialise();
   const reordered = await ordered.getCatalog(constants.TV_TYPE, catalog.id);
-  assert(reordered.data[0]?.id === bbcId, 'saved order must win over source channel numbers');
+  assert(
+    reordered.data[0]?.id === bbcId,
+    'saved order must win over source channel numbers'
+  );
   const meta = (await aio.getMeta(constants.TV_TYPE, bbcId)).data;
   assert(meta?.name === 'BBC One', 'expected M3U channel meta');
-  assert(meta.channelNumber === 20, 'meta must keep the playlist channel number');
+  assert(
+    meta.channelNumber === 20,
+    'meta must keep the playlist channel number'
+  );
   assert(
     meta?.videos === undefined,
     'M3U-only meta must not include EPG videos'
@@ -708,7 +728,10 @@ async function validateIptvBuiltins(core: CoreModule) {
     assert(bbc, 'IPTV catalog must contain BBC One');
     const meta = (await aio.getMeta(core.constants.TV_TYPE, bbc.id)).data;
     assert(meta?.name === 'BBC One', 'IPTV channel metadata must resolve');
-    assert(meta.logo === 'https://example.com/bbc-logo.png', 'IPTV channel details must retain the channel logo');
+    assert(
+      meta.logo === 'https://example.com/bbc-logo.png',
+      'IPTV channel details must retain the channel logo'
+    );
     assert(
       Boolean(meta.videos?.length) === epg,
       'only the guide may supply programme metadata'
@@ -1049,6 +1072,18 @@ async function validateParallelStreamResolution(core: CoreModule) {
     const fallbackMeta = await fallback.getMeta(
       core.constants.TV_TYPE,
       'unavailable-channel'
+    );
+    const requestsBefore = metaIds.length;
+    const unsupported = await fallback.getMeta(
+      core.constants.TV_TYPE,
+      'foreign:missing'
+    );
+    assert(
+      !unsupported.success &&
+        !unsupported.data &&
+        unsupported.errors.length === 0 &&
+        metaIds.length === requestsBefore,
+      'unsupported IDs must not reach any metadata provider'
     );
     assert(
       fallbackMeta.success &&
@@ -1423,7 +1458,82 @@ async function validateGuideChoicesAndPersistence(
   };
   try {
     await assertStoredClean(saved.uuid);
+    if (process.env.BENCH_SEGMENTS) {
+      const { token } = await core.ensureExportToken(saved.uuid, password);
+      const measure = async (
+        label: string,
+        check: (uuid: string, password: string) => Promise<unknown>
+      ) => {
+        const start = performance.now();
+        for (let i = 0; i < 8; i++) {
+          const credentials = await core.resolveExportToken(token);
+          await check(credentials.uuid, credentials.password);
+        }
+        console.log(label, '8 segment checks (ms)', performance.now() - start);
+      };
+      await measure('full', (id, pass) =>
+        core.UserRepository.getUser(id, pass)
+      );
+      await measure('segment', (id, pass) =>
+        core.UserRepository.verifySegmentUser(id, pass)
+      );
+      await core.UserRepository.verifySegmentUser(saved.uuid, 'wrong').then(
+        () => {
+          throw new Error('segment accepted wrong password');
+        },
+        () => undefined
+      );
+      await core.deleteExportTokensForUser(saved.uuid);
+      await core.resolveExportToken(token).then(
+        () => {
+          throw new Error('revoked token accepted');
+        },
+        (error) =>
+          assert(
+            error.code === 'unauthorized',
+            'revocation must take effect immediately'
+          )
+      );
+    }
+    const db = core.getDb();
+    const activity = async () =>
+      (
+        await db.one<{ accessed_at: string | Date }>(
+          core.sql`SELECT accessed_at FROM users WHERE uuid = ${saved.uuid}`
+        )
+      ).accessed_at;
+    await db.exec(
+      core.sql`UPDATE users SET accessed_at = ${db.intervalAgo(1, 'days')} WHERE uuid = ${saved.uuid}`
+    );
+    const previous = await activity();
+    await core.UserRepository.getUser(saved.uuid, 'invalid-password').then(
+      () => {
+        throw new Error('invalid password accepted');
+      },
+      (error) =>
+        assert(
+          error.code === 'USER_INVALID_DETAILS',
+          'expected invalid credentials'
+        )
+    );
+    assert(
+      String(await activity()) === String(previous),
+      'failed logins must not extend user activity'
+    );
     const restored = await core.UserRepository.getRawUser(saved.uuid, password);
+    assert(
+      String(await activity()) !== String(previous),
+      'successful reads must renew stale activity'
+    );
+    await db.exec(
+      core.sql`UPDATE users SET accessed_at = ${db.intervalAgo(10, 'seconds')} WHERE uuid = ${saved.uuid}`
+    );
+    const recent = await activity();
+    await core.UserRepository.getUser(saved.uuid, password);
+    assert(
+      String(await activity()) === String(recent),
+      'recent activity must not be rewritten'
+    );
     assert(
       restored?.channelMappings?.[0].epgSource?.channelId === alternateId,
       'guide choice must survive UserData persistence'
@@ -1438,7 +1548,10 @@ async function validateGuideChoicesAndPersistence(
           mapping.streams![0].addonId,
       'presets and stream order must survive persistence'
     );
-    assert(restored.channelOrder?.[0] === mapping.id, 'channel order must survive UserData persistence');
+    assert(
+      restored.channelOrder?.[0] === mapping.id,
+      'channel order must survive UserData persistence'
+    );
     await core.UserRepository.updateUser(saved.uuid, password, {
       ...restored,
       enableSeadex: true,
@@ -1484,8 +1597,219 @@ async function validateGuideChoicesAndPersistence(
   );
 }
 
-async function validateDetailsOnlyEnrichment(sourceBase: string, core: CoreModule) {
-  const { TMDBMetadata } = await import('../packages/core/dist/metadata/tmdb.js');
+async function validateExperiencePolicies(
+  sourceBase: string,
+  core: CoreModule
+) {
+  const playlist = new core.M3uAddon({
+    sourceUrl: `${sourceBase}/list.m3u`,
+    timeout: 5000,
+  });
+  const bbcId = (await playlist.getCatalog()).find(
+    (channel) => channel.name === 'BBC One'
+  )!.id;
+  const mainGuide = new core.XmltvAddon({
+    sourceUrl: `${sourceBase}/guide.xml`,
+    timeout: 5000,
+  });
+  const mainChannelId = (await mainGuide.getCatalog()).find(
+    (channel) => channel.name === 'BBC One'
+  )!.id;
+  const laterGuide = new core.XmltvAddon({
+    sourceUrl: `${sourceBase}/later-guide.xml`,
+    timeout: 5000,
+  });
+  const laterChannelId = (await laterGuide.getCatalog())[0].id;
+  const presets = [
+    {
+      ...xmltvPreset,
+      options: {
+        ...xmltvPreset.options,
+        sourceUrl: `${sourceBase}/guide.xml`,
+      },
+    },
+    {
+      ...xmltvPreset,
+      instanceId: 'alternate',
+      options: {
+        ...xmltvPreset.options,
+        name: 'Alternate guide',
+        sourceUrl: `${sourceBase}/alternate-guide.xml`,
+      },
+    },
+    {
+      ...xmltvPreset,
+      instanceId: 'later',
+      options: {
+        ...xmltvPreset.options,
+        name: 'Later guide',
+        sourceUrl: `${sourceBase}/later-guide.xml`,
+      },
+    },
+    {
+      ...m3uPreset,
+      options: {
+        ...m3uPreset.options,
+        sourceUrl: `${sourceBase}/list.m3u`,
+      },
+    },
+  ];
+  const inventory = await new core.AIOStreams({
+    ...core.UserDataSchema.parse(liveTvUserData(presets)),
+    channelMappings: [],
+  }).initialise();
+  const instance = (preset: string) => addonInstanceId(inventory, preset);
+  const draftFor = (
+    mapping: NonNullable<UserData['channelMappings']>[number],
+    extra: Partial<UserData> = {}
+  ) =>
+    core.UserDataSchema.parse({
+      ...liveTvUserData(presets, [mapping]),
+      ...extra,
+    });
+  const baseMapping = {
+    id: bbcId,
+    canonicalAddonId: instance('xmltv-1'),
+    name: 'BBC One',
+    streams: [
+      {
+        addonId: instance('m3u-1'),
+        channelId: bbcId,
+        confidence: 0,
+        enabled: true,
+      },
+    ],
+  };
+  const policyMeta = async (
+    epgMode: 'strict' | 'fallback' | 'merge',
+    epgSource: { addonId: string; channelId: string }
+  ) =>
+    (
+      await new core.AIOStreams(
+        draftFor({
+          ...baseMapping,
+          epgMode,
+          epgSource,
+          epgFallbackSources: [
+            { addonId: instance('later'), channelId: laterChannelId },
+          ],
+        })
+      ).initialise()
+    ).getMeta(core.constants.TV_TYPE, bbcId);
+
+  const strict = await policyMeta('strict', {
+    addonId: instance('alternate'),
+    channelId: 'bbc.unknown',
+  });
+  assert(
+    (strict.data?.videos ?? []).length === 0,
+    'strict guide policy must not fall back to another source'
+  );
+  const fallback = await policyMeta('fallback', {
+    addonId: instance('alternate'),
+    channelId: 'bbc.unknown',
+  });
+  assert(
+    fallback.data?.videos?.[0]?.title === 'Later programme',
+    'fallback guide policy must fill an empty preferred guide'
+  );
+  const merge = await new core.AIOStreams(
+    draftFor({
+      ...baseMapping,
+      epgMode: 'merge',
+      epgSource: { addonId: instance('xmltv-1'), channelId: mainChannelId },
+      epgFallbackSources: [
+        { addonId: instance('later'), channelId: laterChannelId },
+      ],
+    })
+  ).initialise();
+  const merged = await merge.getMeta(core.constants.TV_TYPE, bbcId);
+  assert(
+    JSON.stringify(merged.data?.videos?.map((video) => video.title)) ===
+      JSON.stringify(['News', 'Later programme']),
+    'merge guide policy must append non-overlapping backup programmes'
+  );
+
+  const collectionDraft = draftFor(
+    {
+      ...baseMapping,
+      epgMode: 'merge',
+      epgSource: { addonId: instance('xmltv-1'), channelId: mainChannelId },
+      epgFallbackSources: [
+        { addonId: instance('later'), channelId: laterChannelId },
+      ],
+    },
+    {
+      mergedCatalogs: [
+        {
+          id: 'aiolivetv.merged.bbc-collection',
+          name: 'BBC collection',
+          type: core.constants.TV_TYPE,
+          catalogIds: [],
+          enabled: true,
+          channelIds: [bbcId],
+        },
+      ],
+    }
+  );
+  const collection = await new core.AIOStreams(collectionDraft).initialise();
+  assert(
+    collection
+      .getCatalogs()
+      .some(
+        (catalog) =>
+          catalog.id === 'aiolivetv.merged.bbc-collection' &&
+          catalog.type === core.constants.TV_TYPE
+      ),
+    'channel collections must be exposed as Live TV catalogs'
+  );
+  const collectionItems = (
+    await collection.getCatalog(
+      core.constants.TV_TYPE,
+      'aiolivetv.merged.bbc-collection'
+    )
+  ).data;
+  assert(
+    collectionItems.length === 1 && collectionItems[0].id === bbcId,
+    'channel collections must contain only the selected channels'
+  );
+
+  const healthDraft = draftFor(
+    {
+      ...baseMapping,
+      epgMode: 'merge',
+      epgSource: { addonId: instance('xmltv-1'), channelId: mainChannelId },
+      epgFallbackSources: [
+        { addonId: instance('later'), channelId: laterChannelId },
+      ],
+    },
+    { sortCriteria: { global: [{ key: 'health', direction: 'desc' }] } }
+  );
+  const health = await new core.AIOStreams(healthDraft).initialise();
+  const healthStreams = (await health.getStreams(bbcId, core.constants.TV_TYPE))
+    .data.streams;
+  assert(
+    healthStreams.length > 0 &&
+      healthStreams.every((stream) => stream.live?.healthStatus),
+    'health sorting must attach a verdict without dropping streams'
+  );
+  const plainStreams = (await merge.getStreams(bbcId, core.constants.TV_TYPE))
+    .data.streams;
+  assert(
+    plainStreams.every((stream) => stream.live?.healthStatus === undefined),
+    'stream health checks must stay opt-in'
+  );
+  console.log(
+    '  [ok] guide fallback policies, channel collections and opt-in stream health'
+  );
+}
+
+async function validateDetailsOnlyEnrichment(
+  sourceBase: string,
+  core: CoreModule
+) {
+  const { TMDBMetadata } =
+    await import('../packages/core/dist/metadata/tmdb.js');
   const original = TMDBMetadata.prototype.getEpgMetadata;
   let lookups = 0;
   TMDBMetadata.prototype.getEpgMetadata = async () => {
@@ -1494,27 +1818,130 @@ async function validateDetailsOnlyEnrichment(sourceBase: string, core: CoreModul
   };
   try {
     const aio = await new core.AIOStreams({
-      ...liveTvUserData([{
-        ...xmltvPreset,
-        options: { ...xmltvPreset.options, sourceUrl: `${sourceBase}/guide-enrichment.xml` },
-      }]),
+      ...liveTvUserData([
+        {
+          ...xmltvPreset,
+          options: {
+            ...xmltvPreset.options,
+            sourceUrl: `${sourceBase}/guide-enrichment.xml`,
+          },
+        },
+      ]),
       tmdbApiKey: 'fixture-key',
     }).initialise();
-    const catalog = aio.getCatalogs().find((item) => item.type === core.constants.TV_TYPE);
+    const catalog = aio
+      .getCatalogs()
+      .find((item) => item.type === core.constants.TV_TYPE);
     assert(catalog, 'expected enrichment fixture catalog');
-    const guide = await aio.getCatalog(core.constants.TV_TYPE, catalog.id, `date=${EPG_START_ISO.slice(0, 10)}`);
+    const guide = await aio.getCatalog(
+      core.constants.TV_TYPE,
+      catalog.id,
+      `date=${EPG_START_ISO.slice(0, 10)}`
+    );
     const channel = guide.metasDetailed?.find((item) => item.videos?.length);
     assert(channel, 'expected scheduled programme in discovery');
     assert(lookups === 0, 'discovery must not query TMDB');
-    assert(channel.videos?.[0]?.overview === 'Latest news', 'discovery must preserve provider metadata');
+    assert(
+      channel.videos?.[0]?.overview === 'Latest news',
+      'discovery must preserve provider metadata'
+    );
     const meta = await aio.getMeta(core.constants.TV_TYPE, channel.id);
     assert(Number(lookups) === 1, 'details must still query TMDB');
-    assert(meta.data?.videos?.[0]?.title === 'The Matrix', 'details must preserve the programme title');
-    assert(meta.data?.videos?.[0]?.cast?.[0] === 'Enriched cast', 'details must receive enriched metadata');
+    assert(
+      meta.data?.videos?.[0]?.title === 'The Matrix',
+      'details must preserve the programme title'
+    );
+    assert(
+      meta.data?.videos?.[0]?.cast?.[0] === 'Enriched cast',
+      'details must receive enriched metadata'
+    );
   } finally {
     TMDBMetadata.prototype.getEpgMetadata = original;
   }
-  console.log('  [ok] TMDB enrichment: discovery skips lookups, channel details enrich on demand');
+  console.log(
+    '  [ok] TMDB enrichment: discovery skips lookups, channel details enrich on demand'
+  );
+}
+
+async function validateSmartRefresh(
+  sourceBase: string,
+  internalBase: string,
+  core: CoreModule
+) {
+  const userData = liveTvUserData([
+    {
+      ...xmltvPreset,
+      options: { ...xmltvPreset.options, sourceUrl: `${sourceBase}/guide.xml` },
+    },
+    {
+      ...m3uPreset,
+      options: { ...m3uPreset.options, sourceUrl: `${sourceBase}/list.m3u` },
+    },
+  ]);
+  const scan = async (options: Record<string, unknown>) => {
+    const response = await fetch(
+      `${internalBase}/api/v${core.constants.API_VERSION}/catalogs/channels`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          userData,
+          autoMatch: true,
+          refresh: true,
+          ...options,
+        }),
+      }
+    );
+    const body = await response.json();
+    assert(
+      response.ok && body.success,
+      `Channels request failed (${response.status}): ${body.error?.message}`
+    );
+    return body.data as import('../packages/frontend/src/lib/api.js').ChannelsResponse;
+  };
+  const initial = await scan({});
+  assert(
+    initial.scan?.inventoryId &&
+      initial.channels.length &&
+      initial.sources.every((source) => source.ok),
+    'expected a complete inventory'
+  );
+  const refreshPresets = [m3uPreset.instanceId];
+  const test = await scan({ refreshPresets, testOnly: true });
+  assert(
+    test.sources.length === 1 &&
+      test.sources[0].streamCount &&
+      !test.channels.length,
+    'expected isolated playlist test'
+  );
+  const result = await scan({
+    refreshPresets,
+    inventoryId: initial.scan.inventoryId,
+  });
+  assert(
+    result.sources.some(
+      (source) =>
+        source.presetId === xmltvPreset.instanceId &&
+        source.cached &&
+        source.epgProvider
+    ),
+    'guide should be reused'
+  );
+  assert(
+    result.sources.some(
+      (source) =>
+        source.presetId === m3uPreset.instanceId && source.ok && !source.cached
+    ),
+    'playlist should be refreshed'
+  );
+  assert(
+    JSON.stringify(result.channels.map((channel) => channel.id)) ===
+      JSON.stringify(initial.channels.map((channel) => channel.id)),
+    'selective refresh changed canonical IDs'
+  );
+  console.log(
+    '  [ok] Channels: isolated source test, selective refresh and stable canonical IDs'
+  );
 }
 
 async function validateSports(
@@ -1560,6 +1987,20 @@ async function validateSports(
     authorization: `Basic ${Buffer.from(`${saved.uuid}:${password}`).toString('base64')}`,
   };
   const stremio = `${internalBase}/stremio/${saved.uuid}/${encodeURIComponent(saved.encryptedPassword)}`;
+  const db = core.getDb();
+  const read = db.maybeOne;
+  try {
+    db.maybeOne = async () => {
+      throw new core.DbError('connection', 'simulated database outage');
+    };
+    const unavailable = await fetch(`${stremio}/manifest.json`);
+    assert(
+      unavailable.status === 503,
+      'a database outage must not be treated as invalid credentials'
+    );
+  } finally {
+    db.maybeOne = read;
+  }
   const catalog = (id: string, extras = '') =>
     json<import('../packages/core/dist/index.js').CatalogResponse>(
       `${stremio}/catalog/tv/${id}${extras ? `/${extras}` : ''}.json`
@@ -1697,23 +2138,25 @@ async function validateSports(
     ].join(',');
     const firstArtworkPage = await catalog(football.id, artworkExtras);
     assert(
-      firstArtworkPage.metas?.map((item) => item.poster).join(',') === expectedPosters &&
-        artworkLookups === 3,
+      firstArtworkPage.metas?.map((item) => item.poster).join(',') ===
+        expectedPosters && artworkLookups === 3,
       'the catalog must fetch missing match artwork and fall back when no artwork exists'
     );
     await core.Cache.clearPrefix('catalog');
     await core.Cache.clearPrefix('sports-data');
     const cachedArtworkPage = await catalog(football.id, artworkExtras);
     assert(
-      cachedArtworkPage.metas?.map((item) => item.poster).join(',') === expectedPosters &&
-        artworkLookups === 3,
+      cachedArtworkPage.metas?.map((item) => item.poster).join(',') ===
+        expectedPosters && artworkLookups === 3,
       'rebuilding the catalog must reuse artwork and defer unavailable lookups, including rate limits'
     );
     const sportsCacheResponse = await fetch(
       `${stremio}/catalog/tv/${football.id}/${artworkExtras}.json`
     );
     assert(
-      sportsCacheResponse.headers.get('cache-control')?.includes('s-maxage=60') &&
+      sportsCacheResponse.headers
+        .get('cache-control')
+        ?.includes('s-maxage=60') &&
         (await sportsCacheResponse.json()).cacheMaxAge === 60,
       'sports catalog responses must expire quickly so refreshed artwork can be shown'
     );
@@ -1813,6 +2256,66 @@ async function main() {
     builtinServer.on('request', createBuiltinHandler(core));
     await core.initDb(process.env.DATABASE_URI!);
     await core.initialiseConfig();
+    if (process.env.BENCH_DB) {
+      const db = core.getDb();
+      const start = performance.now();
+      await Promise.all(
+        Array.from({ length: 50 }, async (_, i) => {
+          const result = await db.one<{ value: number }>(
+            core.sql`SELECT CAST(${i} AS INTEGER) AS value`
+          );
+          assert(
+            result.value === i,
+            'concurrent database results must remain isolated'
+          );
+        })
+      );
+      await db.ping();
+      console.log('50 concurrent DB reads (ms)', performance.now() - start);
+    }
+    const legacySalt = '$2b$10$abcdefghijklmnopqrstuu';
+    const legacyKey = pbkdf2Sync(
+      'fixture',
+      Buffer.from(legacySalt, 'hex'),
+      100000,
+      32,
+      'sha512'
+    );
+    const restoredKey = await core.deriveKey('fixture', legacySalt);
+    assert(
+      restoredKey.key.equals(legacyKey),
+      'legacy configurations must retain their original key'
+    );
+    const [first, second] = await Promise.all([
+      core.deriveKey('fixture'),
+      core.deriveKey('fixture'),
+    ]);
+    assert(
+      !first.key.equals(second.key),
+      'new configurations must have independent salts'
+    );
+    const version = core.SettingsRepository.getVersion;
+    let checks = 0;
+    try {
+      core.SettingsRepository.getVersion = async () => {
+        checks++;
+        throw new Error('simulated database outage');
+      };
+      const results = await Promise.allSettled(
+        Array.from({ length: 50 }, () => core.refreshConfigIfChanged())
+      );
+      assert(
+        checks === 1 && results.every((r) => r.status === 'rejected'),
+        'concurrent settings checks must share failures'
+      );
+    } finally {
+      core.SettingsRepository.getVersion = version;
+    }
+    await core.refreshConfigIfChanged();
+    assert(
+      !core.decryptString('malformed').success,
+      'invalid encrypted input must be rejected'
+    );
 
     const deps = {
       AIOStreams: core.AIOStreams,
@@ -1828,10 +2331,29 @@ async function main() {
     await validateChannelMappings(sourceBase, deps);
     await validateParallelStreamResolution(core);
     await validateGuideChoicesAndPersistence(sourceBase, core);
+    await validateExperiencePolicies(sourceBase, core);
     await validateDetailsOnlyEnrichment(sourceBase, core);
     const { default: app } = await import('../packages/server/src/app.js');
     builtinServer.removeAllListeners('request');
     builtinServer.on('request', app);
+    const db = core.getDb();
+    const ping = db.ping;
+    try {
+      db.ping = async () => {
+        throw new Error('simulated database outage');
+      };
+      const live = await fetch(`${internalBase}/healthz`);
+      const ready = await fetch(
+        `${internalBase}/api/v${core.constants.API_VERSION}/health`
+      );
+      assert(
+        live.status === 200 && ready.status === 503,
+        'liveness must survive database outages'
+      );
+    } finally {
+      db.ping = ping;
+    }
+    await validateSmartRefresh(sourceBase, internalBase, core);
     await validateSports(sourceBase, internalBase, core);
     console.log('Live TV E2E: todos os checks passaram.');
   } finally {

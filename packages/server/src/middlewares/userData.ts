@@ -71,23 +71,6 @@ export const userDataMiddleware = async (
   const resource = resourceMatch[1];
 
   try {
-    // Check if user exists
-    const userExists = await UserRepository.checkUserExists(uuid);
-    if (!userExists) {
-      if (constants.RESOURCES.includes(resource as Resource)) {
-        res.status(200).json(
-          StremioTransformer.createDynamicError(resource as Resource, {
-            errorDescription: 'User not found',
-          })
-        );
-        return;
-      }
-      next(new APIError(constants.ErrorCode.USER_INVALID_DETAILS));
-      return;
-    }
-
-    let password = undefined;
-
     // decrypt the encrypted password
     const { success: successfulDecryption, data: decryptedPassword } =
       decryptString(encryptedPassword);
@@ -158,10 +141,22 @@ export const userDataMiddleware = async (
     req.uuid = uuid;
     next();
   } catch (error: any) {
-    logger.error(error.message);
+    if (
+      error instanceof APIError &&
+      error.code === constants.ErrorCode.USER_INVALID_DETAILS &&
+      constants.RESOURCES.includes(resource as Resource)
+    ) {
+      res.status(200).json(
+        StremioTransformer.createDynamicError(resource as Resource, {
+          errorDescription: error.message,
+        })
+      );
+      return;
+    }
     if (error instanceof APIError) {
       next(error);
     } else {
+      logger.error(error);
       next(new APIError(constants.ErrorCode.INTERNAL_SERVER_ERROR));
     }
   }

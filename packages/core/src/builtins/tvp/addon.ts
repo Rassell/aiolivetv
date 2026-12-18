@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { Manifest, Meta, MetaPreview } from '../../db/index.js';
-import { TV_TYPE } from '../../utils/constants.js';
+import { TV_TYPE, ChannelNotFoundError } from '../../utils/constants.js';
 import { Cache, decodeHtmlEntities, makeRequest } from '../../utils/index.js';
 import {
   applyEpgTimeShift,
@@ -507,7 +507,7 @@ export class TvpAddon {
     const channel = (await loadChannels(this.config)).find(
       (item) => item.id === channelId
     );
-    if (!channel) throw new Error(`Channel not found: ${channelId}`);
+    if (!channel) throw new ChannelNotFoundError();
 
     const guideDate = resolveGuideDate();
     const programmes = await loadProgrammesForUtcDay(

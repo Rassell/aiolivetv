@@ -4,6 +4,7 @@ import { CHANNEL_TYPE, LIVE_STREAM_TYPE, TV_TYPE } from '../utils/constants.js';
 import type { ChannelStreamSource } from '../db/channelMapping.js';
 import {
   compactChannelName,
+  compareChannelNames,
   containsAsWordSequence,
   getChannelNameSimilarity,
   normalizeChannelGroup,
@@ -180,13 +181,7 @@ export function compareChannelOrder(
   const a = readChannelNumber(left.channelNumber) ?? Infinity;
   const b = readChannelNumber(right.channelNumber) ?? Infinity;
   if (a !== b) return a - b;
-  return (left.name ?? left.id).localeCompare(
-    right.name ?? right.id,
-    undefined,
-    {
-      sensitivity: 'base',
-    }
-  );
+  return compareChannelNames(left.name ?? left.id, right.name ?? right.id);
 }
 
 export function sortLiveCatalogItems<T extends LiveChannelOrderFields>(
@@ -213,12 +208,18 @@ function normaliseId(value?: string) {
     .trim();
 }
 
+/** IPTV-org uses `uk` where guides use `gb`; keep one canonical code. */
+function normaliseCountry(value?: string) {
+  const country = normaliseId(value);
+  return country === 'uk' ? 'gb' : country;
+}
+
 /** Normalized once per candidate and reused throughout a Channels scan. */
 export function prepareChannelMatchCandidate(candidate: ChannelMatchCandidate) {
   return {
     id: normaliseId(candidate.id),
     tvgId: normaliseId(candidate.tvgId),
-    country: normaliseId(candidate.country),
+    country: normaliseCountry(candidate.country),
     language: normaliseId(candidate.language),
     logo: normaliseId(candidate.logo),
     categories: new Set(
@@ -250,17 +251,24 @@ function equalPreparedId(left: string, right: string) {
 
 export function getPreparedChannelMatchConfidence(
   left: PreparedChannelMatchCandidate,
-  right: PreparedChannelMatchCandidate
+  right: PreparedChannelMatchCandidate,
+  reasons?: string[]
 ) {
+  if (left.country && right.country && left.country !== right.country) {
+    reasons?.push('Different countries');
+    return 0;
+  }
   if (
     equalPreparedId(left.tvgId, right.tvgId) ||
     equalPreparedId(left.tvgId, right.id) ||
     equalPreparedId(left.id, right.tvgId)
   ) {
+    reasons?.push('Matching channel ID');
     return 1;
   }
 
   let best = 0;
+  let bestReason = '';
   for (const a of left.names) {
     for (const b of right.names) {
       if (!a.normalized || !b.normalized) continue;
@@ -300,20 +308,38 @@ export function getPreparedChannelMatchConfidence(
       }
       if (Boolean(a.numbers) !== Boolean(b.numbers))
         score = Math.min(score, 0.8);
-      best = Math.max(best, score);
+      if (score > best) {
+        best = score;
+        bestReason = alias
+          ? 'Channel alias'
+          : a.compact === b.compact
+            ? 'Normalized channel name'
+            : 'Similar channel name (review identity)';
+      }
     }
   }
   if (!best) return 0;
+  reasons?.push(bestReason);
   const strongName = isHighConfidenceChannelMatch(best);
-  if (equalPreparedId(left.country, right.country)) best += 0.03;
-  if (equalPreparedId(left.language, right.language)) best += 0.03;
+  if (equalPreparedId(left.country, right.country)) {
+    best += 0.03;
+    reasons?.push('Same country');
+  }
+  if (equalPreparedId(left.language, right.language)) {
+    best += 0.03;
+    reasons?.push('Same language');
+  }
   for (const category of right.categories) {
     if (left.categories.has(category)) {
       best += 0.02;
+      reasons?.push('Shared category');
       break;
     }
   }
-  if (equalPreparedId(left.logo, right.logo)) best += 0.02;
+  if (equalPreparedId(left.logo, right.logo)) {
+    best += 0.02;
+    reasons?.push('Same logo');
+  }
   return Math.min(best, strongName ? 0.99 : 0.89);
 }
 

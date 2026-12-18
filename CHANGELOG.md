@@ -1,5 +1,69 @@
 # Changelog
 
+## [1.10.0](https://github.com/mrcanelas/aiolivetv/compare/v1.9.2...v1.10.0) (2026-12-16)
+
+
+### Features
+
+* **channels:** smart refresh and source diagnostics ([#54](https://github.com/mrcanelas/aiolivetv/issues/54)) ([939566a](https://github.com/mrcanelas/aiolivetv/commit/939566ad107d28053ad01482eaf3129f61721f49))
+* **live-tv:** guided setup, guide policies, explainable matching and stream health ([#56](https://github.com/mrcanelas/aiolivetv/issues/56)) ([2b16bc4](https://github.com/mrcanelas/aiolivetv/commit/2b16bc40be00098821483b931f40b260c0213f54))
+
+
+### Bug Fixes
+
+* **tests:** include match reasons in catalog response type ([#57](https://github.com/mrcanelas/aiolivetv/issues/57)) ([529c934](https://github.com/mrcanelas/aiolivetv/commit/529c9345cb26f89ab47e71d3e26923e263662ba8))
+
+<!-- release-contributors -->
+### Contributors
+
+Thanks to @mrcanelas for the contributions included in this release.
+
+## [1.9.2](https://github.com/mrcanelas/aiolivetv/compare/v1.9.1...v1.9.2) (2026-12-15)
+
+
+### Features
+
+* **cache:** retain bounded metadata snapshots during transient source failures ([a892d14](https://github.com/mrcanelas/aiolivetv/commit/a892d14954bb986d2a29719347427c9ca9c50731))
+
+
+### Bug Fixes
+
+* **cache:** avoid repeated failed page refreshes and reject incomplete sources ([04e092a](https://github.com/mrcanelas/aiolivetv/commit/04e092ae0a83a5cdc6ce382d454fae3502f33dc4))
+* **health:** probe process liveness within the Docker timeout ([5e183b5](https://github.com/mrcanelas/aiolivetv/commit/5e183b50989195f1c59036003643a6a46764c28f))
+* **http:** abort expired scan requests and honor provider retry windows ([845404c](https://github.com/mrcanelas/aiolivetv/commit/845404cf571dd175844fadac81b9c64cc7d59454))
+* **security:** check connection addresses and isolate credentials on redirects ([f7ded70](https://github.com/mrcanelas/aiolivetv/commit/f7ded709015e2085f98dafe6bfc3effdd9c49c5e))
+
+
+### Performance Improvements
+
+* **channels:** reuse locale comparison for large source catalogs ([5d22b28](https://github.com/mrcanelas/aiolivetv/commit/5d22b28e39f7b9a64d3b0c1df012e53123782770))
+* **crypto:** derive keys asynchronously and generate hex salts for new configs ([f884184](https://github.com/mrcanelas/aiolivetv/commit/f884184c82f3217e139b70b52142a3ac8f3314ac))
+* **exports:** reuse segment authentication proof while checking live token and user state ([1e535d0](https://github.com/mrcanelas/aiolivetv/commit/1e535d0e3bac1faabe143361332d85196affa3cf))
+* **m3u:** parse playlists in cooperative batches without splitting the entire source ([3e81e0d](https://github.com/mrcanelas/aiolivetv/commit/3e81e0dbb94dd1ab401f17b32a219169dc5fac6a))
+* **scan:** limit concurrent sources and initialise draft addons once ([6e7a90d](https://github.com/mrcanelas/aiolivetv/commit/6e7a90d1fa9c3ddf8101f189f8bb9d83dc671d21))
+
+
+### Documentation
+
+* document reliability benchmarks for 1.9.2 ([b174788](https://github.com/mrcanelas/aiolivetv/commit/b1747882c12c021c3a384f7c855e237577a073dd))
+
+<!-- release-contributors -->
+### Contributors
+
+Thanks to @mrcanelas for the contributions included in this release.
+
+## [1.9.1](https://github.com/mrcanelas/aiolivetv/compare/v1.9.0...v1.9.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* improve database resilience and live TV source error handling ([fb58091](https://github.com/mrcanelas/aiolivetv/commit/fb580911aff8e637838dbb93df59be394d3ab7ec))
+
+<!-- release-contributors -->
+### Contributors
+
+Thanks to @mrcanelas for the contributions included in this release.
+
 ## [1.9.0](https://github.com/mrcanelas/aiolivetv/compare/v1.8.0...v1.9.0) (2026-11-14)
 
 

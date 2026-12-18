@@ -1,5 +1,7 @@
-﻿import { UserData } from '../schemas.js';
+﻿import { createHmac, randomBytes } from 'node:crypto';
+import { UserData } from '../schemas.js';
 import { getDb } from '../db.js';
+import { DbError } from '../errors.js';
 import { sql } from '../sql.js';
 import { config as appConfig } from '../../config/index.js';
 import {
@@ -20,6 +22,8 @@ import {
 
 const APIError = constants.APIError;
 const logger = createLogger('users');
+const segmentProofKey = randomBytes(32);
+const segmentProofs = new Map<string, number>();
 
 interface UserRow {
   uuid: string;
@@ -34,6 +38,9 @@ interface UserRow {
 
 function dbError(err: unknown, fallback = constants.ErrorCode.DATABASE_ERROR) {
   if (err instanceof constants.APIError) return err;
+  if (err instanceof DbError && err.kind === 'connection') {
+    return new APIError(constants.ErrorCode.DATABASE_ERROR, 503);
+  }
   return new APIError(fallback);
 }
 
@@ -132,7 +139,7 @@ export class UserRepository {
       return row !== null;
     } catch (error) {
       logger.error(`Error checking user existence: ${error}`);
-      throw new APIError(constants.ErrorCode.DATABASE_ERROR);
+      throw dbError(error);
     }
   }
 
@@ -148,7 +155,7 @@ export class UserRepository {
       if (error instanceof APIError) throw error;
       const msg = error instanceof Error ? error.message : String(error);
       logger.error(`Error retrieving user ${uuid}: ${msg}`);
-      throw new APIError(constants.ErrorCode.DATABASE_ERROR);
+      throw dbError(error);
     }
   }
 
@@ -170,6 +177,7 @@ export class UserRepository {
             `Merged parent config ${config.parentConfig!.uuid} for user ${uuid}`
           );
         } catch (e) {
+          if (e instanceof DbError) throw e;
           const msg = e instanceof Error ? e.message : String(e);
           logger.warn(
             `Could not load parent config ${config.parentConfig!.uuid} for user ${uuid}: ${msg}`
@@ -177,43 +185,88 @@ export class UserRepository {
         }
       }
 
-      logger.info(`Retrieved configuration for user ${uuid}`);
+      logger.debug('Retrieved user configuration');
       return config;
     } catch (error) {
       if (error instanceof APIError) throw error;
       const msg = error instanceof Error ? error.message : String(error);
       logger.error(`Error retrieving user ${uuid}: ${msg}`);
-      throw new APIError(constants.ErrorCode.DATABASE_ERROR);
+      throw dbError(error);
     }
   }
 
-  private static async loadRawUser(
-    uuid: string,
-    password: string
-  ): Promise<UserData> {
+  // Called only after resolving the export token against the live database.
+  // Cache proof of successful authentication, never credentials or user data.
+  static async verifySegmentUser(uuid: string, password: string): Promise<void> {
+    const row = await this.readUserRow(uuid);
+    const proof = createHmac('sha256', segmentProofKey)
+      .update(JSON.stringify([uuid, password, row.password_hash, row.config_salt]))
+      .update(row.config)
+      .digest('hex');
+    if (!row.touch_due && (segmentProofs.get(proof) ?? 0) > Date.now()) return;
+    await this.loadRawUser(uuid, password, row);
+    segmentProofs.delete(proof);
+    segmentProofs.set(proof, Date.now() + 60_000);
+    if (segmentProofs.size > 1024)
+      segmentProofs.delete(segmentProofs.keys().next().value!);
+  }
+
+  private static activityDue() {
+    return sql`(accessed_at IS NULL OR accessed_at < ${getDb().intervalAgo(1, 'minutes')})`;
+  }
+
+  private static async readUserRow(uuid: string) {
     const db = getDb();
-    const row = await db.maybeOne<UserRow>(
-      sql`SELECT config, config_salt, password_hash FROM users WHERE uuid = ${uuid}`
+    // Use the database clock for both SQLite and Postgres. Recheck on write
+    // so concurrent reads cannot keep rewriting the same activity timestamp.
+    const due = this.activityDue();
+    const row = await db.maybeOne<UserRow & { touch_due: boolean | number }>(
+      sql`SELECT config, config_salt, password_hash, ${due} AS touch_due
+          FROM users WHERE uuid = ${uuid}`
     );
 
     if (!row || !row.config) {
       throw new APIError(constants.ErrorCode.USER_INVALID_DETAILS);
     }
 
-    await db.exec(
-      sql`UPDATE users SET accessed_at = CURRENT_TIMESTAMP WHERE uuid = ${uuid}`
-    );
+    return row;
+  }
 
+  private static async loadRawUser(
+    uuid: string,
+    password: string,
+    snapshot?: UserRow & { touch_due: boolean | number }
+  ): Promise<UserData> {
+    const started = performance.now();
+    const row = snapshot ?? (await this.readUserRow(uuid));
+    const loaded = performance.now();
     const isValid = await verifyHash(password, row.password_hash);
     if (!isValid) {
       throw new APIError(constants.ErrorCode.USER_INVALID_DETAILS);
     }
 
+    const verified = performance.now();
     const decryptedConfig = await this.decryptConfig(
       row.config,
       password,
       row.config_salt
     );
+    logger.debug(
+      {
+        readMs: loaded - started,
+        verifyMs: verified - loaded,
+        decryptMs: performance.now() - verified,
+        touchDue: Boolean(row.touch_due),
+      },
+      'user configuration loaded'
+    );
+    if (row.touch_due) {
+      const db = getDb();
+      const due = this.activityDue();
+      await db.exec(
+        sql`UPDATE users SET accessed_at = CURRENT_TIMESTAMP WHERE uuid = ${uuid} AND ${due}`
+      );
+    }
 
     decryptedConfig.trusted =
       appConfig.userLimits.trusted.uuids

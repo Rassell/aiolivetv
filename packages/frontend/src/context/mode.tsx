@@ -8,6 +8,12 @@ interface ModeContextType {
   setMode: (mode: Mode) => void;
   isFirstTime: boolean;
   setIsFirstTime: (isFirstTime: boolean) => void;
+  easySetup: boolean;
+  setEasySetup: (value: boolean) => void;
+  setupLanguage: 'en' | 'pt-BR';
+  setSetupLanguage: (value: 'en' | 'pt-BR') => void;
+  setupCountry: string;
+  setSetupCountry: (value: string) => void;
 }
 
 const ModeContext = React.createContext<ModeContextType | undefined>(undefined);
@@ -16,6 +22,14 @@ const MODE_STORAGE_KEY = 'aiolivetv-mode';
 const FIRST_TIME_KEY = 'aiolivetv-first-time';
 
 export function ModeProvider({ children }: { children: React.ReactNode }) {
+  const [easySetup, setEasySetup] = React.useState(false);
+  const [setupLanguage, setSetupLanguage] = React.useState<'en' | 'pt-BR'>(
+    () =>
+      typeof navigator !== 'undefined' && navigator.language.startsWith('pt')
+        ? 'pt-BR'
+        : 'en'
+  );
+  const [setupCountry, setSetupCountry] = React.useState('');
   const [mode, setModeState] = React.useState<Mode>(() => {
     if (typeof window !== 'undefined') {
       const savedMode = readLocalStorage(MODE_STORAGE_KEY);
@@ -52,6 +66,12 @@ export function ModeProvider({ children }: { children: React.ReactNode }) {
         setMode,
         isFirstTime,
         setIsFirstTime,
+        easySetup,
+        setEasySetup,
+        setupLanguage,
+        setSetupLanguage,
+        setupCountry,
+        setSetupCountry,
       }}
     >
       {children}

@@ -40,6 +40,8 @@ On **Addons**, install at least one live source. Typical combinations:
 
 For each source, leave **Resources** at the defaults unless you only want streams from that source (then select **Stream** so its channels are not listed twice).
 
+**Easy Setup** (Simple mode) guides you through the same three steps: add a source, test and review channels, save and install. Choose **English** or **Português (Brasil)** for the strip and, optionally, a two-letter country to prefill regional sources. Use **Test source** in the add dialog to confirm that a playlist or guide loads before installing it.
+
 XMLTV, Xtream, TVHeadend, Pluto TV, Vivo TV, Claro TV+ and Mi.tv can shift programme times with **EPG Time Shift**. Local playlists or a LAN TVHeadend need `HTTP_ALLOW_PRIVATE_URLS=true` on a personal instance — leave it `false` on anything shared. TVHeadend proxy playback also needs `TVHEADEND_PROXY_ENABLED=true` when players cannot reach the TVH HTTP port directly. Pluto TV uses community regional M3U/XMLTV catalogs — see [Sources](/guides/sources#pluto-tv).
 
 To feed Jellyfin (or other players) from a saved config, use the **Jellyfin / Outros players** block on **Save / Install** — see [Export to Jellyfin](/guides/jellyfin). Export proxy playback is controlled separately with `EXPORT_PROXY_ENABLED`.
@@ -53,6 +55,7 @@ You can:
 - enable or disable a channel
 - accept or reject a suggested stream
 - add a manual mapping
+- choose a guide policy (strict, fallback or merge) for EPG-backed channels
 - change stream order
 
 Nothing is stored until you click **Save**. See [Channels](/guides/channels).

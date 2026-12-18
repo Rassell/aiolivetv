@@ -1,6 +1,6 @@
 import type { z } from 'zod';
 import type { Manifest, Meta, MetaPreview, Stream } from '../../db/index.js';
-import { TV_TYPE } from '../../utils/constants.js';
+import { TV_TYPE, ChannelNotFoundError } from '../../utils/constants.js';
 import { resolveNotWebReady } from '../../streams/web-readiness.js';
 import {
   applyEpgTimeShift,
@@ -206,7 +206,7 @@ export class PlutoTvAddon {
     const rawId = decodeChannelId(id);
     const { m3u, xmltv } = await loadPlutoCatalog(this.config);
     const channel = findChannel(m3u.channels, rawId);
-    if (!channel) throw new Error(`Channel not found: ${rawId}`);
+    if (!channel) throw new ChannelNotFoundError();
 
     const encodedId = encodedIdFor(channel);
     const guideDate = resolveGuideDate();

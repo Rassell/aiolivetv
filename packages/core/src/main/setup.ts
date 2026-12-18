@@ -1,4 +1,5 @@
-﻿import {
+﻿import pLimit from 'p-limit';
+import {
   createLogger,
   Env,
   getSimpleTextHash,
@@ -146,21 +147,27 @@ export function validateAddon(ctx: AIOStreamsContext, addon: Addon): void {
 }
 
 export async function fetchManifests(ctx: AIOStreamsContext): Promise<void> {
+  const limit = ctx.options?.scanSignal ? pLimit(4) : undefined;
   ctx.manifests = Object.fromEntries(
     await Promise.all(
       ctx.addons.map(async (addon) => {
+        const started = Date.now();
         try {
           validateAddon(ctx, addon);
-          return [
-            addon.instanceId,
-            await new Wrapper(addon).getManifest({
+          const fetchManifest = () =>
+            new Wrapper(addon).getManifest({
+              signal: ctx.options?.scanSignal,
               timeout: ctx.options?.increasedManifestTimeout
                 ? appConfig.resources.timeouts.manifestIncreased
                 : undefined,
               bypassCache: ctx.options?.bypassManifestCache,
-            }),
-          ];
+            });
+          const manifest = await (limit
+            ? limit(fetchManifest)
+            : fetchManifest());
+          return [addon.instanceId, manifest];
         } catch (error: any) {
+          ctx.options?.scanSignal?.throwIfAborted();
           if (ctx.options?.skipFailedAddons !== false) {
             ctx.addonInitialisationErrors.push({
               addon: addon,
@@ -173,6 +180,12 @@ export async function fetchManifests(ctx: AIOStreamsContext): Promise<void> {
             return [addon.instanceId, null];
           }
           throw error;
+        } finally {
+          if (addon.instanceId)
+            ctx.options?.scanManifestMs?.set(
+              addon.instanceId,
+              Date.now() - started
+            );
         }
       })
     )
@@ -453,9 +466,17 @@ export function buildResources(ctx: AIOStreamsContext): void {
   if (liveTvMerged) {
     ctx.userData.mergedCatalogs = [
       liveTvMerged,
-      ...(ctx.userData.mergedCatalogs ?? []).filter(
-        (catalog) => !isLiveTvMergedCatalogId(catalog.id)
-      ),
+      ...(ctx.userData.mergedCatalogs ?? [])
+        .filter((catalog) => !isLiveTvMergedCatalogId(catalog.id))
+        .map((catalog) =>
+          catalog.channelIds
+            ? {
+                ...catalog,
+                type: constants.TV_TYPE,
+                catalogIds: liveTvMerged.catalogIds,
+              }
+            : catalog
+        ),
     ];
   }
 
